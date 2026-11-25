@@ -55,5 +55,4 @@ lock quickly), or set the setuid bit (`chmod +s /path/to/spookylock`)
 
 ## License
 
-Spookylock is dual licensed under the MIT license and Apache 2.0 license.
-You may choose which one you prefer.
+This project is licensed under either of Apache License, Version 2.0 or MIT license at your option.
