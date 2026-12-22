@@ -35,6 +35,10 @@ struct Options {
     /// Override the starting kitten theme name.
     #[arg(long)]
     theme: Option<String>,
+
+    /// Optional marker file written only after PAM authentication succeeds.
+    #[arg(long)]
+    unlock_file: Option<PathBuf>,
 }
 
 enum PreviewRequest {
@@ -57,6 +61,7 @@ struct AppState {
     failed_attempts: usize,
     auth_in_flight: bool,
     unlocked: bool,
+    unlock_file: Option<PathBuf>,
     theme_notice_gen: Arc<AtomicU64>,
     preview_tx: Sender<PreviewRequest>,
 }
@@ -246,7 +251,11 @@ fn try_login(s: &mut Cursive, state: &SharedState, pw: &str) {
             match outcome {
                 Ok(()) => {
                     st.unlocked = true;
+                    let unlock_file = st.unlock_file.clone();
                     drop(st);
+                    if let Some(path) = unlock_file {
+                        let _ = std::fs::write(&path, "ok");
+                    }
                     s.quit();
                 }
                 Err(err) => {
@@ -628,6 +637,7 @@ fn main() -> std::io::Result<()> {
         failed_attempts: 0,
         auth_in_flight: false,
         unlocked: false,
+        unlock_file: opts.unlock_file,
         theme_notice_gen,
         preview_tx: preview_tx.clone(),
     }));

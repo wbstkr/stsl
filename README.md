@@ -6,13 +6,16 @@ A simple, themeable screen locker forked from `spookylock` that runs inside **`k
 
 `stsl` keeps `spookylock`'s modular two-binary architecture:
 
-- **`stsl`**: Launcher binary. By default, launches `kitty` fullscreen inside `cage` with a private `0700` Unix remote-control socket restricted strictly to `set-colors`. Also supports `--no-cage` (direct `kitty` launch for testing/WM rules) and `--vt` (original `/dev/console` + `VT_LOCKSWITCH` TTY lock mode).
-- **`stsl-interface`**: `cursive` TUI (using `TerminalDefault` colors and the `crossterm` backend) that authenticates the target user via PAM and wraps **`kitten themes`** for live theme previewing and switching without modifying `~/.config/kitty/kitty.conf`.
+- **`stsl`**: Launcher binary. By default, switches to a new blank VT, sets `VT_LOCKSWITCH` (so `Ctrl+Alt+F*` and desktop compositor keybinds like Hyprland cannot bypass it), **drops privileges back to your normal user** (preserving supplementary groups like `video`/`render`/`input`/`seat`), unsets `WAYLAND_DISPLAY`/`DISPLAY`, and runs bare **`cage` + `kitty`** natively on the physical display. If `cage` fails to start on the VT (e.g. DRM/seat contention), it automatically falls back to running `stsl-interface` directly on the locked raw TTY so you're never stuck on a blank screen.
+  - Only unlocks after `stsl-interface` both exits `0` and writes a private unlock marker created only on PAM success.
+  - Pass `--no-cage` for an unisolated fullscreen `kitty` preview window inside your current session (no root required).
+  - Pass `--tty` to skip `cage`/`kitty` and use the raw-TTY interface on the locked VT directly.
+- **`stsl-interface`**: `cursive` TUI (using `TerminalDefault` colors and the `crossterm` backend) that authenticates the target user via PAM (on a background thread so the UI never freezes) and wraps **`kitten themes`** for live theme previewing and switching without modifying `~/.config/kitty/kitty.conf`.
 
 ## Runtime Dependencies
 
 - `kitty` (includes `kitten`) — terminal renderer and theme provider
-- `cage` — Wayland kiosk compositor (optional if using `--no-cage` or `--vt`)
+- `cage` — Wayland kiosk compositor (optional if using `--no-cage` or `--tty`)
 - Linux-PAM (`libpam0g` / `pam`)
 
 ## Configuration
@@ -64,10 +67,10 @@ To fetch or update the full 300+ theme list from `kovidgoyal/kitty-themes`, eith
 - **`Ctrl+T`**: Cycle to the next theme
 - **`Ctrl+P`**: Open the searchable **Theme Picker** dialog
   - `Ctrl+F`: Jump straight to the **Search** bar
-  - `Enter` (in Search): Leave the search bar and focus the theme list
+  - `Enter` (in Search): Leave the search bar, preview the highlighted match, and focus the theme list
   - `Up`/`Down` or `j`/`k`: Live-preview the highlighted theme across the entire `kitty` window
   - Click **Filter** (`All` / `Dark` / `Light`) to narrow themes
-  - **Apply**: Use theme for this session
+  - **Apply** (or `Enter` on list): Apply theme immediately for this session
   - **Save Default**: Persist `theme = "..."` to `config.toml` (preserving comments)
   - **Refresh**: Update kitty's theme cache
   - **Cancel** / `Esc`: Revert to the previous theme
@@ -81,8 +84,8 @@ Status messages appear **underneath** the password box: authentication status pe
 Installs `kitty`, `cage`, and PAM headers, builds `stsl`, and installs both binaries:
 
 ```sh
-./install.sh          # installs to /usr/local/bin
-./install.sh --user   # installs to ~/.local/bin
+./install.sh --setuid        # installs to /usr/local/bin and enables promptless VT locking
+./install.sh --user          # installs to ~/.local/bin (without setuid)
 ```
 
 ### Option 2: Arch Linux `PKGBUILD`
@@ -102,10 +105,35 @@ cargo build --release
 
 Run directly from `target/release/stsl` (it automatically finds the sibling `stsl-interface` binary), or copy both `target/release/stsl` and `target/release/stsl-interface` to somewhere on `$PATH`.
 
-- **Default (`cage` + `kitty`)**: No root or `setuid` required.
-- **Direct `kitty` (no kiosk isolation)**: `stsl --no-cage`
-- **Legacy VT lock mode (`--vt`)**: Requires effective root privileges (`sudo` or `chmod +s /path/to/stsl`) to access `/dev/console`. Note that `Save Default` refuses to write `config.toml` while running as root for a non-root user.
-- **PAM service troubleshooting**: `stsl` passes your `$USER` environment variable to `stsl-interface --user $USER`. If your regular password fails, check the PAM status message — on Debian/Ubuntu use `pam_service = "common-auth"` (or `"login"`), and on Arch/CachyOS try `"login"` if `"system-auth"` fails for your user stack.
+## Enabling True Locking (for `hypridle` / keybinds)
+
+True locking needs `/dev/console` access solely for VT switching and `VT_LOCKSWITCH`. Only the parent `stsl` process keeps `/dev/console` open; `cage`, `kitty`, and `stsl-interface` immediately drop back to your real user account.
+
+Choose one:
+
+- **`setuid` root on `stsl`** *(recommended — no `sudo` prompt ever)*:
+  ```sh
+  sudo chown root:root /usr/local/bin/stsl && sudo chmod 4755 /usr/local/bin/stsl
+  ```
+- **Or passwordless `sudoers` rule**:
+  ```sh
+  echo "$USER ALL=(root) NOPASSWD: /usr/local/bin/stsl" | sudo tee /etc/sudoers.d/stsl
+  ```
+  and invoke `sudo -n stsl`.
+
+Then in `~/.config/hypr/hypridle.conf`:
+
+```ini
+general {
+    lock_cmd = pidof stsl || stsl
+}
+```
+
+### Flags & Troubleshooting
+
+- **Unisolated preview (no root, no VT lock)**: `stsl --no-cage`
+- **Raw TTY on locked VT (skip `cage`/`kitty`)**: `stsl --tty`
+- **PAM service troubleshooting**: `stsl` passes your real user (resolved via `getuid()` / `SUDO_UID`) to `stsl-interface`. If your regular password fails, check the PAM status message — on Debian/Ubuntu use `pam_service = "common-auth"` (or `"login"`), and on Arch/CachyOS try `"login"` if `"system-auth"` fails for your user stack.
 
 ## License
 

@@ -69,13 +69,17 @@ impl Console {
         self.inner.get_next_vt(self)
     }
 
+    pub fn try_new_vt(&self) -> std::io::Result<Vt<'_>> {
+        self.inner.try_get_next_vt(self)
+    }
+
     pub fn lock_switch(&self) -> VtLockGuard<'_> {
         VtLockGuard::acquire(self)
     }
 
     pub fn on_vt<T>(&self, target: &Vt, action: impl Fn() -> T) -> T {
         let current = self.current_vt();
-        let _guard = VtSwitchGuard::acquire(self, &current, &target);
+        let _guard = VtSwitchGuard::acquire(self, &current, target);
 
         action()
     }
@@ -129,6 +133,7 @@ impl<'c, 'vt> Drop for VtSwitchGuard<'c, 'vt> {
 trait IoctlConsole {
     fn get_current_vt(&self) -> Vt<'_>;
     fn get_next_vt<'c>(&self, console: &'c Console) -> Vt<'c>;
+    fn try_get_next_vt<'c>(&self, console: &'c Console) -> std::io::Result<Vt<'c>>;
     fn activate(&self, vt: &Vt);
     fn wait_active(&self, vt: &Vt);
     fn lockswitch(&self);
@@ -148,12 +153,23 @@ impl IoctlConsole for Inner {
     }
 
     fn get_next_vt<'c>(&self, console: &'c Console) -> Vt<'c> {
+        self.try_get_next_vt(console)
+            .expect("Failed to allocate a free VT via VT_OPENQRY")
+    }
+
+    fn try_get_next_vt<'c>(&self, console: &'c Console) -> std::io::Result<Vt<'c>> {
         let mut n: libc::c_int = 0;
-        unsafe {
-            libc::ioctl(self.fd(), sys::VT_OPENQRY, &mut n as *mut libc::c_int);
+        let ret = unsafe { libc::ioctl(self.fd(), sys::VT_OPENQRY, &mut n as *mut libc::c_int) };
+        if ret == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if n <= 0 {
+            return Err(std::io::Error::other(format!(
+                "VT_OPENQRY returned invalid VT number: {n}"
+            )));
         }
 
-        Vt::allocate_with_number(console, VtNumber(n))
+        Ok(Vt::allocate_with_number(console, VtNumber(n)))
     }
 
     fn activate(&self, vt: &Vt) {
@@ -214,6 +230,10 @@ impl<'c> Vt<'c> {
         }
     }
 
+    pub fn number(&self) -> i32 {
+        self.number.0
+    }
+
     pub fn stream(&self) -> std::io::Result<VtStream<'_>> {
         VtStream::from_vt(self)
     }
@@ -251,6 +271,16 @@ impl<'vt> VtStream<'vt> {
             .open(path)?;
 
         Ok(Self::with_file(file))
+    }
+
+    pub fn chown(&self, uid: u32, gid: u32) -> std::io::Result<()> {
+        use std::os::unix::io::AsRawFd;
+        let ret = unsafe { libc::fchown(self.file.as_raw_fd(), uid, gid) };
+        if ret == -1 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     }
 }
 

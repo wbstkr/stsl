@@ -129,12 +129,17 @@ pub fn resolve_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
 /// Returns `Config::default()` when no default config file exists.
 pub fn load_config(explicit: Option<&Path>) -> io::Result<(Config, Option<PathBuf>)> {
     let path = resolve_config_path(explicit);
-    let Some(config_path) = path else {
+    load_config_at(path.as_deref(), explicit.is_some())
+}
+
+/// Load configuration from a pre-resolved path, treating missing files as defaults unless `required`.
+pub fn load_config_at(path: Option<&Path>, required: bool) -> io::Result<(Config, Option<PathBuf>)> {
+    let Some(config_path) = path.map(Path::to_path_buf) else {
         return Ok((Config::default(), None));
     };
 
     if !config_path.exists() {
-        if explicit.is_some() {
+        if required {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("Config file not found: {}", config_path.display()),

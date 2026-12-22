@@ -4,6 +4,7 @@ set -euo pipefail
 PREFIX="/usr/local"
 SKIP_DEPS=0
 USE_USER_PREFIX=0
+ENABLE_SETUID=0
 
 usage() {
     cat <<'EOF'
@@ -16,6 +17,8 @@ Options:
   --user           Install into ~/.local/bin (no sudo required for binary copy)
   --prefix <DIR>   Install into <DIR>/bin (default: /usr/local)
   --skip-deps      Skip installing system packages via the package manager
+  --setuid         Set root setuid (chmod 4755) on `stsl` so hypridle can lock
+                   without a sudo prompt (drops back to your user before cage/kitty)
   -h, --help       Show this help message
 EOF
 }
@@ -37,6 +40,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-deps)
             SKIP_DEPS=1
+            shift
+            ;;
+        --setuid)
+            ENABLE_SETUID=1
             shift
             ;;
         -h|--help)
@@ -91,7 +98,23 @@ else
     sudo install -Dm755 target/release/stsl-interface "${BIN_DIR}/stsl-interface"
 fi
 
+if [[ "$ENABLE_SETUID" -eq 1 ]]; then
+    echo "Setting root setuid bit on ${BIN_DIR}/stsl..."
+    sudo chown root:root "${BIN_DIR}/stsl"
+    sudo chmod 4755 "${BIN_DIR}/stsl"
+fi
+
 echo "Installed stsl and stsl-interface to ${BIN_DIR}."
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
     echo "Note: ${BIN_DIR} is not currently on your \$PATH."
+fi
+
+if [[ "$ENABLE_SETUID" -eq 0 ]]; then
+    cat <<EOF
+
+To enable true VT-locked screen locking (no sudo prompt, works with hypridle):
+  sudo chown root:root ${BIN_DIR}/stsl && sudo chmod 4755 ${BIN_DIR}/stsl
+
+(Or re-run this script with --setuid, or configure a NOPASSWD sudoers rule for \`sudo -n stsl\`.)
+EOF
 fi

@@ -1,4 +1,5 @@
 use crate::config::KittyConfig;
+use crate::user;
 use std::env;
 use std::fs;
 use std::io;
@@ -9,6 +10,7 @@ use std::process::Command;
 /// RAII private runtime directory (`0700`) for kitty's remote-control socket and temporary theme conf.
 pub struct RuntimeDir {
     path: PathBuf,
+    owner: Option<(u32, u32)>,
 }
 
 impl RuntimeDir {
@@ -18,18 +20,32 @@ impl RuntimeDir {
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(env::temp_dir);
+        Self::create_in(&base, None)
+    }
 
-        let uid = unsafe { libc::geteuid() };
+    pub fn create_for_user(base: Option<&Path>, uid: u32, gid: u32) -> io::Result<Self> {
+        let dir_base = base
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(env::temp_dir);
+        Self::create_in(&dir_base, Some((uid, gid)))
+    }
+
+    fn create_in(base: &Path, owner: Option<(u32, u32)>) -> io::Result<Self> {
+        let owner_uid = owner.map(|(u, _)| u).unwrap_or_else(|| unsafe { libc::geteuid() });
         let pid = std::process::id();
-        let path = base.join(format!("stsl-{uid}-{pid}"));
+        let path = base.join(format!("stsl-{owner_uid}-{pid}"));
 
         if path.exists() {
             let _ = fs::remove_dir_all(&path);
         }
         fs::create_dir_all(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        if let Some((uid, gid)) = owner {
+            user::chown_path(&path, uid, gid)?;
+        }
 
-        Ok(Self { path })
+        Ok(Self { path, owner })
     }
 
     pub fn path(&self) -> &Path {
@@ -44,10 +60,17 @@ impl RuntimeDir {
         format!("unix:{}", self.socket_path().display())
     }
 
+    pub fn unlock_file_path(&self) -> PathBuf {
+        self.path.join("unlocked")
+    }
+
     pub fn write_private_file(&self, filename: &str, contents: &str) -> io::Result<PathBuf> {
         let file_path = self.path.join(filename);
         fs::write(&file_path, contents)?;
         fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600))?;
+        if let Some((uid, gid)) = self.owner {
+            user::chown_path(&file_path, uid, gid)?;
+        }
         Ok(file_path)
     }
 }
@@ -75,6 +98,8 @@ impl LaunchPlan {
 pub struct LaunchOptions<'a> {
     pub cfg: &'a KittyConfig,
     pub use_cage: bool,
+    /// Pass `--start-as=fullscreen` to kitty (omit inside bare `cage`, which fills the output).
+    pub fullscreen: bool,
     pub socket_url: &'a str,
     pub initial_theme_conf: Option<&'a Path>,
     pub interface_path: &'a Path,
@@ -83,10 +108,13 @@ pub struct LaunchOptions<'a> {
 
 /// Build the argv plan to launch `stsl-interface` inside `kitty` (optionally wrapped in `cage`).
 pub fn build_launch_plan(opts: &LaunchOptions<'_>) -> LaunchPlan {
-    let mut kitty_args = vec![
-        "--title".to_string(),
-        "stsl".to_string(),
-        "--start-as=fullscreen".to_string(),
+    let mut kitty_args = vec!["--title".to_string(), "stsl".to_string()];
+
+    if opts.fullscreen {
+        kitty_args.push("--start-as=fullscreen".to_string());
+    }
+
+    kitty_args.extend([
         "--listen-on".to_string(),
         opts.socket_url.to_string(),
         "--override".to_string(),
@@ -108,7 +136,7 @@ pub fn build_launch_plan(opts: &LaunchOptions<'_>) -> LaunchPlan {
         "confirm_os_window_close=0".to_string(),
         "--override".to_string(),
         "enable_audio_bell=no".to_string(),
-    ];
+    ]);
 
     if let Some(theme_conf) = opts.initial_theme_conf {
         kitty_args.push("--override".to_string());
@@ -185,6 +213,7 @@ mod tests {
         let plan = build_launch_plan(&LaunchOptions {
             cfg: &cfg,
             use_cage: true,
+            fullscreen: false,
             socket_url: "unix:/run/user/1000/stsl/kitty.sock",
             initial_theme_conf: Some(theme_path),
             interface_path: iface,
@@ -195,7 +224,7 @@ mod tests {
         assert_eq!(plan.args[0], "-s");
         assert_eq!(plan.args[1], "--");
         assert_eq!(plan.args[2], "kitty");
-        assert!(plan.args.contains(&"--start-as=fullscreen".to_string()));
+        assert!(!plan.args.contains(&"--start-as=fullscreen".to_string()));
         assert!(plan.args.contains(&"unix:/run/user/1000/stsl/kitty.sock".to_string()));
         assert!(plan.args.contains(&"include /run/user/1000/stsl/initial.conf".to_string()));
         assert!(plan.args.contains(&"clear_all_shortcuts=yes".to_string()));
@@ -218,6 +247,7 @@ mod tests {
         let plan = build_launch_plan(&LaunchOptions {
             cfg: &cfg,
             use_cage: false,
+            fullscreen: true,
             socket_url: "unix:/tmp/test.sock",
             initial_theme_conf: None,
             interface_path: iface,
@@ -225,6 +255,7 @@ mod tests {
         });
 
         assert_eq!(plan.program, "kitty");
+        assert!(plan.args.contains(&"--start-as=fullscreen".to_string()));
         assert!(!plan.args.iter().any(|a| a.starts_with("include ")));
         assert!(plan.args.contains(&"allow_remote_control=socket-only".to_string()));
     }
