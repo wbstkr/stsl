@@ -16,7 +16,7 @@ jobs:
     - name: Install OS dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libpam0g libpam0g-dev libclang-dev
+        sudo apt-get install -y libpam0g libpam0g-dev
     - name: Generate cargo lockfile
       run: cargo generate-lockfile
     - name: Cache cargo

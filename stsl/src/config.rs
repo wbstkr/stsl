@@ -74,7 +74,7 @@ impl Default for UiConfig {
             input_width: 32,
             borders: true,
             shadow: false,
-            password_mask: String::new(),
+            password_mask: "*".to_string(),
             show_theme_hint: false,
         }
     }
@@ -224,7 +224,7 @@ mod tests {
         assert_eq!(cfg.ui.input_width, 32);
         assert!(cfg.ui.borders);
         assert!(!cfg.ui.shadow);
-        assert_eq!(cfg.ui.mask_char(), None);
+        assert_eq!(cfg.ui.mask_char(), Some('*'));
         assert_eq!(cfg.auth.pam_service, "system-auth");
     }
 

@@ -50,6 +50,7 @@ struct AppState {
     themes: Vec<KittyThemeEntry>,
     active_theme: String,
     failed_attempts: usize,
+    auth_in_flight: bool,
     unlocked: bool,
     preview_tx: Sender<PreviewRequest>,
 }
@@ -149,51 +150,75 @@ fn set_status(s: &mut Cursive, text: &str) {
 }
 
 fn try_login(s: &mut Cursive, state: &SharedState, pw: &str) {
-    let (user, pam_service, error_message, show_attempts) = {
-        let st = state.lock().unwrap();
+    let (user, pam_service, error_message, show_attempts, cb_sink) = {
+        let mut st = state.lock().unwrap();
+        if st.auth_in_flight {
+            return;
+        }
+        st.auth_in_flight = true;
         (
             st.user.clone(),
             st.cfg.auth.pam_service.clone(),
             st.cfg.auth.error_message.clone(),
             st.cfg.auth.show_attempts,
+            s.cb_sink().clone(),
         )
     };
 
-    let auth_ok = match pam_client2::Context::new(
-        &pam_service,
-        Some(&user),
-        pam_client2::conv_mock::Conversation::with_credentials(&user, pw),
-    ) {
-        Ok(mut ctx) => ctx.authenticate(pam_client2::Flag::NONE).is_ok(),
-        Err(err) => {
-            s.call_on_name("pw", |v: &mut MaskedInput| v.clear());
-            set_status(s, &format!("PAM error ({pam_service}): {err}"));
-            return;
-        }
-    };
-
-    if auth_ok {
-        state.lock().unwrap().unlocked = true;
-        s.quit();
-        return;
-    }
-
-    let attempts = {
-        let mut st = state.lock().unwrap();
-        st.failed_attempts += 1;
-        st.failed_attempts
-    };
-
     s.call_on_name("pw", |v: &mut MaskedInput| v.clear());
+    set_status(s, "Authenticating...");
 
-    if !error_message.is_empty() {
-        let msg = if show_attempts {
-            format!("{error_message} (attempts: {attempts})")
-        } else {
-            error_message
+    let password = pw.to_string();
+    let state_bg = Arc::clone(state);
+
+    thread::spawn(move || {
+        let outcome = match pam_client2::Context::new(
+            &pam_service,
+            Some(&user),
+            pam_client2::conv_mock::Conversation::with_credentials(&user, &password),
+        ) {
+            Ok(mut ctx) => ctx.authenticate(pam_client2::Flag::NONE),
+            Err(err) => Err(err),
         };
-        set_status(s, &msg);
-    }
+
+        let _ = cb_sink.send(Box::new(move |s| {
+            let mut st = state_bg.lock().unwrap();
+            st.auth_in_flight = false;
+
+            match outcome {
+                Ok(()) => {
+                    st.unlocked = true;
+                    drop(st);
+                    s.quit();
+                }
+                Err(err) => {
+                    st.failed_attempts += 1;
+                    let attempts = st.failed_attempts;
+                    drop(st);
+
+                    if err.code() == pam_client2::ErrorCode::AUTH_ERR {
+                        if !error_message.is_empty() {
+                            let msg = if show_attempts {
+                                format!("{error_message} (attempts: {attempts})")
+                            } else {
+                                error_message
+                            };
+                            set_status(s, &msg);
+                        } else {
+                            set_status(s, "");
+                        }
+                    } else {
+                        set_status(
+                            s,
+                            &format!(
+                                "PAM error ({pam_service}): {err} — check [auth].pam_service"
+                            ),
+                        );
+                    }
+                }
+            }
+        }));
+    });
 }
 
 fn cycle_theme(state: &SharedState) {
@@ -516,6 +541,7 @@ fn main() -> std::io::Result<()> {
         themes,
         active_theme: active_theme.clone(),
         failed_attempts: 0,
+        auth_in_flight: false,
         unlocked: false,
         preview_tx: preview_tx.clone(),
     }));

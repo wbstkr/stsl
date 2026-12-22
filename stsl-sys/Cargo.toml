@@ -5,8 +5,5 @@ authors = ["toshokan <toshokan@shojigate.net>"]
 license = "MIT OR Apache-2.0"
 edition = "2024"
 
-[build-dependencies]
-bindgen = "0.73"
-
 [dependencies]
 libc = "0.2"

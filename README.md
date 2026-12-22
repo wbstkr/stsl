@@ -37,8 +37,8 @@ show_username = false
 input_width = 32
 borders = true
 shadow = false
-# "" hides input completely; e.g. "*" or "•" shows masked characters
-password_mask = ""
+# "" hides input completely; default is "*" (or e.g. "•")
+password_mask = "*"
 show_theme_hint = false
 
 [auth]
@@ -72,17 +72,18 @@ To fetch or update the full 300+ theme list from `kovidgoyal/kitty-themes`, eith
 
 ## Building & Installation
 
-Build dependencies: `libpam0g-dev` and `libclang-dev` (for `bindgen`).
+Build dependency: `libpam0g-dev` (Debian/Ubuntu) or `pam` (Arch/Fedora). `libclang` / `bindgen` is **not** required.
 
 ```sh
 cargo build --release
 ```
 
-Copy `target/release/stsl` and `target/release/stsl-interface` to somewhere on `$PATH`.
+Run directly from `target/release/stsl` (it automatically finds the sibling `stsl-interface` binary), or copy both `target/release/stsl` and `target/release/stsl-interface` to somewhere on `$PATH`.
 
 - **Default (`cage` + `kitty`)**: No root or `setuid` required.
 - **Direct `kitty` (no kiosk isolation)**: `stsl --no-cage`
 - **Legacy VT lock mode (`--vt`)**: Requires effective root privileges (`sudo` or `chmod +s /path/to/stsl`) to access `/dev/console`. Note that `Save Default` refuses to write `config.toml` while running as root for a non-root user.
+- **PAM service troubleshooting**: `stsl` passes your `$USER` environment variable to `stsl-interface --user $USER`. If your regular password fails, check the PAM status message — on Debian/Ubuntu use `pam_service = "common-auth"` (or `"login"`), and on Arch/CachyOS try `"login"` if `"system-auth"` fails for your user stack.
 
 ## License
 

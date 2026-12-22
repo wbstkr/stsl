@@ -1,10 +1,22 @@
 mod sys {
-    #![allow(non_upper_case_globals)]
     #![allow(non_camel_case_types)]
-    #![allow(non_snake_case)]
-    #![allow(dead_code)]
 
-    include!(concat!(env!("OUT_DIR"), "/vt_bindings.rs"));
+    // Frozen Linux ABI values from <linux/vt.h>
+    pub const VT_OPENQRY: libc::Ioctl = 0x5600;
+    pub const VT_GETSTATE: libc::Ioctl = 0x5603;
+    pub const VT_ACTIVATE: libc::Ioctl = 0x5606;
+    pub const VT_WAITACTIVE: libc::Ioctl = 0x5607;
+    pub const VT_DISALLOCATE: libc::Ioctl = 0x5608;
+    pub const VT_LOCKSWITCH: libc::Ioctl = 0x560B;
+    pub const VT_UNLOCKSWITCH: libc::Ioctl = 0x560C;
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct vt_stat {
+        pub v_active: libc::c_ushort,
+        pub v_signal: libc::c_ushort,
+        pub v_state: libc::c_ushort,
+    }
 }
 
 use std::fs::File;
@@ -130,11 +142,7 @@ impl IoctlConsole for Inner {
 
         let mut s = sys::vt_stat::default();
         unsafe {
-            libc::ioctl(
-                self.fd(),
-                sys::VT_GETSTATE.into(),
-                &mut s as *mut sys::vt_stat,
-            );
+            libc::ioctl(self.fd(), sys::VT_GETSTATE, &mut s as *mut sys::vt_stat);
         }
         Vt::with_number(VtNumber(s.v_active.try_into().unwrap()))
     }
@@ -142,11 +150,7 @@ impl IoctlConsole for Inner {
     fn get_next_vt<'c>(&self, console: &'c Console) -> Vt<'c> {
         let mut n: libc::c_int = 0;
         unsafe {
-            libc::ioctl(
-                self.fd(),
-                sys::VT_OPENQRY.into(),
-                &mut n as *mut libc::c_int,
-            );
+            libc::ioctl(self.fd(), sys::VT_OPENQRY, &mut n as *mut libc::c_int);
         }
 
         Vt::allocate_with_number(console, VtNumber(n))
@@ -155,33 +159,33 @@ impl IoctlConsole for Inner {
     fn activate(&self, vt: &Vt) {
         let n: libc::c_int = vt.number.0;
         unsafe {
-            libc::ioctl(self.fd(), sys::VT_ACTIVATE.into(), n);
+            libc::ioctl(self.fd(), sys::VT_ACTIVATE, n);
         }
     }
 
     fn wait_active(&self, vt: &Vt) {
         let n: libc::c_int = vt.number.0;
         unsafe {
-            libc::ioctl(self.fd(), sys::VT_WAITACTIVE.into(), n);
+            libc::ioctl(self.fd(), sys::VT_WAITACTIVE, n);
         }
     }
 
     fn lockswitch(&self) {
         unsafe {
-            libc::ioctl(self.fd(), sys::VT_LOCKSWITCH.into(), 1);
+            libc::ioctl(self.fd(), sys::VT_LOCKSWITCH, 1);
         }
     }
 
     fn unlockswitch(&self) {
         unsafe {
-            libc::ioctl(self.fd(), sys::VT_UNLOCKSWITCH.into(), 1);
+            libc::ioctl(self.fd(), sys::VT_UNLOCKSWITCH, 1);
         }
     }
 
     unsafe fn disallocate(&self, vt: &Vt) {
         let n: libc::c_int = vt.number.0;
         unsafe {
-            libc::ioctl(self.fd(), sys::VT_DISALLOCATE.into(), n);
+            libc::ioctl(self.fd(), sys::VT_DISALLOCATE, n);
         }
     }
 }
