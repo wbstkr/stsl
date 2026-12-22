@@ -379,6 +379,7 @@ fn open_theme_picker(s: &mut Cursive, state: &SharedState) {
                 let notice_gen = {
                     let mut st = state_submit.lock().unwrap();
                     st.active_theme = chosen.clone();
+                    request_preview(&st, &chosen, false);
                     Arc::clone(&st.theme_notice_gen)
                 };
                 s.pop_layer();
@@ -407,8 +408,20 @@ fn open_theme_picker(s: &mut Cursive, state: &SharedState) {
                 repopulate_picker(s, &themes, text, cur_filter, Some(&cur_active));
             }
         })
-        .on_submit(|s, _| {
-            let _ = s.focus_name("theme_list");
+        .on_submit({
+            let state_search_submit = Arc::clone(state);
+            move |s, _| {
+                let _ = s.focus_name("theme_list");
+                let selected = s
+                    .call_on_name("theme_list", |list: &mut SelectView<String>| {
+                        list.selection().map(|v| (*v).clone())
+                    })
+                    .flatten();
+                if let Some(name) = selected {
+                    let st = state_search_submit.lock().unwrap();
+                    request_preview(&st, &name, false);
+                }
+            }
         })
         .with_name("picker_search")
         .min_width(24);

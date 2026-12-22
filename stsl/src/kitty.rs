@@ -93,6 +93,21 @@ pub fn build_launch_plan(opts: &LaunchOptions<'_>) -> LaunchPlan {
         "allow_remote_control=socket-only".to_string(),
         "--override".to_string(),
         "remote_control_password=\"\" set-colors".to_string(),
+        // Lock down kitty so tabs/windows/shells/links cannot be opened from the lockscreen.
+        "--override".to_string(),
+        "clear_all_shortcuts=yes".to_string(),
+        "--override".to_string(),
+        "clear_all_mouse_actions=yes".to_string(),
+        "--override".to_string(),
+        "tab_bar_style=hidden".to_string(),
+        "--override".to_string(),
+        "shell_integration=disabled".to_string(),
+        "--override".to_string(),
+        "allow_hyperlinks=no".to_string(),
+        "--override".to_string(),
+        "confirm_os_window_close=0".to_string(),
+        "--override".to_string(),
+        "enable_audio_bell=no".to_string(),
     ];
 
     if let Some(theme_conf) = opts.initial_theme_conf {
@@ -183,6 +198,10 @@ mod tests {
         assert!(plan.args.contains(&"--start-as=fullscreen".to_string()));
         assert!(plan.args.contains(&"unix:/run/user/1000/stsl/kitty.sock".to_string()));
         assert!(plan.args.contains(&"include /run/user/1000/stsl/initial.conf".to_string()));
+        assert!(plan.args.contains(&"clear_all_shortcuts=yes".to_string()));
+        assert!(plan.args.contains(&"clear_all_mouse_actions=yes".to_string()));
+        assert!(plan.args.contains(&"tab_bar_style=hidden".to_string()));
+        assert!(plan.args.contains(&"shell_integration=disabled".to_string()));
         assert!(plan.args.contains(&"font_size=14".to_string()));
         assert_eq!(
             &plan.args[plan.args.len() - 4..],
