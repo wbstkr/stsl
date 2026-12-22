@@ -294,8 +294,6 @@ fn build_systemd_run_args(opts: &SystemdSessionOptions<'_>) -> Vec<String> {
         "-p".to_string(),
         "TTYReset=yes".to_string(),
         "-p".to_string(),
-        "TTYVHangup=yes".to_string(),
-        "-p".to_string(),
         "StandardInput=tty-fail".to_string(),
         "-p".to_string(),
         "StandardOutput=null".to_string(),
@@ -511,22 +509,58 @@ fn run_vt_mode(
                 note = Some("cage or kitty not found on $PATH; fell back to raw TTY.".to_string());
             }
 
-            // Reopen the target VT cleanly in case cage/libseat revoked or altered the previous fd.
-            let tty_stream = with_ctx("open target VT for raw TTY fallback", target.stream())?;
-            if user::is_elevated() {
-                let _ = tty_stream.chown(target_user.uid, target_user.gid);
+            // Reopen the target VT cleanly and retry briefly in case systemd/logind/libseat is
+            // still tearing down or hanging up the VT.
+            let mut last_fallback_err = None;
+            for attempt in 0..10 {
+                let raw_res: Result<(), (&'static str, io::Error)> = (|| {
+                    let tty_stream = target
+                        .stream()
+                        .map_err(|e| ("open target VT for raw TTY fallback", e))?;
+                    if user::is_elevated() {
+                        let _ = tty_stream.chown(target_user.uid, target_user.gid);
+                    }
+                    run_raw_tty_on_vt(
+                        &tty_stream,
+                        target_user,
+                        interface_path,
+                        &interface_args,
+                        &unlock_file,
+                    )
+                    .map_err(|e| ("run raw TTY interface", e))
+                })();
+
+                match raw_res {
+                    Ok(()) => return Ok(note),
+                    Err((step, err)) => {
+                        let transient = matches!(
+                            err.raw_os_error(),
+                            Some(libc::EIO | libc::EPERM | libc::EBUSY)
+                        );
+                        let wrapped = io::Error::new(err.kind(), format!("{step}: {err}"));
+                        if transient && attempt < 9 {
+                            last_fallback_err = Some(wrapped);
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            continue;
+                        }
+                        if let Some(note) = &note {
+                            return Err(io::Error::new(
+                                wrapped.kind(),
+                                format!("{note}\n{wrapped}"),
+                            ));
+                        }
+                        return Err(wrapped);
+                    }
+                }
             }
-            with_ctx(
-                "run raw TTY interface",
-                run_raw_tty_on_vt(
-                    &tty_stream,
-                    target_user,
-                    interface_path,
-                    &interface_args,
-                    &unlock_file,
-                ),
-            )?;
-            Ok(note)
+
+            let err = last_fallback_err
+                .unwrap_or_else(|| io::Error::other("raw TTY fallback failed"));
+            if let Some(note) = &note {
+                Err(io::Error::new(err.kind(), format!("{note}\n{err}")))
+            } else {
+                Err(err)
+            }
         })?;
 
     if let Some(note) = cage_fallback_note {
@@ -676,7 +710,7 @@ mod tests {
         assert!(args.contains(&"PAMName=login".to_string()));
         assert!(args.contains(&"TTYPath=/dev/tty3".to_string()));
         assert!(args.contains(&"TTYReset=yes".to_string()));
-        assert!(args.contains(&"TTYVHangup=yes".to_string()));
+        assert!(!args.contains(&"TTYVHangup=yes".to_string()));
         assert!(args.contains(&"StandardInput=tty-fail".to_string()));
         assert!(args.contains(&"StandardOutput=null".to_string()));
         assert!(args.contains(&"StandardError=file:/run/user/1000/stsl-1000-42/cage.log".to_string()));
