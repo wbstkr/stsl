@@ -1,4 +1,5 @@
 use clap::Parser;
+use cursive::align::HAlign;
 use cursive::event::{Event, Key};
 use cursive::theme::{BorderStyle, Palette, Theme};
 use cursive::view::{Nameable, Resizable, Scrollable};
@@ -8,9 +9,11 @@ use cursive::views::{
 use cursive::{CbSink, Cursive};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 use stsl::config::{Config, DEFAULT_THEME_NAME, load_config, persist_theme};
 use stsl::kitten_themes::{
     self, KittyThemeEntry, ThemeFilter, ThemeSource, discover_themes, fetch_theme_conf,
@@ -43,6 +46,8 @@ enum PreviewRequest {
     Shutdown,
 }
 
+const THEME_NOTICE_DURATION: Duration = Duration::from_secs(3);
+
 struct AppState {
     cfg: Config,
     config_path: Option<PathBuf>,
@@ -52,12 +57,65 @@ struct AppState {
     failed_attempts: usize,
     auth_in_flight: bool,
     unlocked: bool,
+    theme_notice_gen: Arc<AtomicU64>,
     preview_tx: Sender<PreviewRequest>,
 }
 
 type SharedState = Arc<Mutex<AppState>>;
 
-fn spawn_preview_worker(cb_sink: CbSink) -> Sender<PreviewRequest> {
+fn show_theme_notice_via_sink(
+    cb_sink: &CbSink,
+    notice_gen: &Arc<AtomicU64>,
+    text: String,
+) {
+    let my_gen = notice_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = cb_sink.send(Box::new(move |s| {
+        s.call_on_name("theme_notice", |v: &mut TextView| {
+            v.set_content(text);
+        });
+    }));
+
+    let cb_clear = cb_sink.clone();
+    let gen_clear = Arc::clone(notice_gen);
+    thread::spawn(move || {
+        thread::sleep(THEME_NOTICE_DURATION);
+        if gen_clear.load(Ordering::SeqCst) == my_gen {
+            let _ = cb_clear.send(Box::new(|s| {
+                s.call_on_name("theme_notice", |v: &mut TextView| {
+                    v.set_content("");
+                });
+            }));
+        }
+    });
+}
+
+fn show_theme_notice(s: &mut Cursive, notice_gen: &Arc<AtomicU64>, text: &str) {
+    let my_gen = notice_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    s.call_on_name("theme_notice", |v: &mut TextView| {
+        v.set_content(text);
+    });
+
+    let cb_clear = s.cb_sink().clone();
+    let gen_clear = Arc::clone(notice_gen);
+    thread::spawn(move || {
+        thread::sleep(THEME_NOTICE_DURATION);
+        if gen_clear.load(Ordering::SeqCst) == my_gen {
+            let _ = cb_clear.send(Box::new(|s| {
+                s.call_on_name("theme_notice", |v: &mut TextView| {
+                    v.set_content("");
+                });
+            }));
+        }
+    });
+}
+
+fn set_auth_status(s: &mut Cursive, text: &str) {
+    s.call_on_name("auth_status", |v: &mut TextView| {
+        v.set_content(text);
+    });
+}
+
+fn spawn_preview_worker(cb_sink: CbSink, notice_gen: Arc<AtomicU64>) -> Sender<PreviewRequest> {
     let (tx, rx) = mpsc::channel::<PreviewRequest>();
     let kitty_listen_on = std::env::var("KITTY_LISTEN_ON").ok();
 
@@ -103,12 +161,18 @@ fn spawn_preview_worker(cb_sink: CbSink) -> Sender<PreviewRequest> {
 
             match apply_res {
                 Ok(()) if report_status => {
-                    let msg = format!("Theme: {}", entry.name);
-                    let _ = cb_sink.send(Box::new(move |s| set_status(s, &msg)));
+                    show_theme_notice_via_sink(
+                        &cb_sink,
+                        &notice_gen,
+                        format!("Theme: {}", entry.name),
+                    );
                 }
                 Err(err) => {
-                    let msg = format!("Theme error: {err}");
-                    let _ = cb_sink.send(Box::new(move |s| set_status(s, &msg)));
+                    show_theme_notice_via_sink(
+                        &cb_sink,
+                        &notice_gen,
+                        format!("Theme error: {err}"),
+                    );
                 }
                 _ => {}
             }
@@ -143,12 +207,6 @@ fn request_preview(state: &AppState, theme_name: &str, report_status: bool) {
     });
 }
 
-fn set_status(s: &mut Cursive, text: &str) {
-    s.call_on_name("status", |v: &mut TextView| {
-        v.set_content(text);
-    });
-}
-
 fn try_login(s: &mut Cursive, state: &SharedState, pw: &str) {
     let (user, pam_service, error_message, show_attempts, cb_sink) = {
         let mut st = state.lock().unwrap();
@@ -166,7 +224,7 @@ fn try_login(s: &mut Cursive, state: &SharedState, pw: &str) {
     };
 
     s.call_on_name("pw", |v: &mut MaskedInput| v.clear());
-    set_status(s, "Authenticating...");
+    set_auth_status(s, "Authenticating...");
 
     let password = pw.to_string();
     let state_bg = Arc::clone(state);
@@ -203,12 +261,12 @@ fn try_login(s: &mut Cursive, state: &SharedState, pw: &str) {
                             } else {
                                 error_message
                             };
-                            set_status(s, &msg);
+                            set_auth_status(s, &msg);
                         } else {
-                            set_status(s, "");
+                            set_auth_status(s, "");
                         }
                     } else {
-                        set_status(
+                        set_auth_status(
                             s,
                             &format!(
                                 "PAM error ({pam_service}): {err} — check [auth].pam_service"
@@ -318,12 +376,13 @@ fn open_theme_picker(s: &mut Cursive, state: &SharedState) {
             let state_submit = Arc::clone(state);
             move |s, theme_name: &String| {
                 let chosen = theme_name.clone();
-                {
+                let notice_gen = {
                     let mut st = state_submit.lock().unwrap();
                     st.active_theme = chosen.clone();
-                }
+                    Arc::clone(&st.theme_notice_gen)
+                };
                 s.pop_layer();
-                set_status(s, &format!("Theme: {chosen}"));
+                show_theme_notice(s, &notice_gen, &format!("Theme: {chosen}"));
                 let _ = s.focus_name("pw");
             }
         })
@@ -347,6 +406,9 @@ fn open_theme_picker(s: &mut Cursive, state: &SharedState) {
                 };
                 repopulate_picker(s, &themes, text, cur_filter, Some(&cur_active));
             }
+        })
+        .on_submit(|s, _| {
+            let _ = s.focus_name("theme_list");
         })
         .with_name("picker_search")
         .min_width(24);
@@ -394,7 +456,7 @@ fn open_theme_picker(s: &mut Cursive, state: &SharedState) {
             LinearLayout::horizontal()
                 .child(TextView::new("").with_name("picker_count"))
                 .child(DummyView.fixed_width(2))
-                .child(TextView::new("Up/Down or j/k: preview  Esc: cancel")),
+                .child(TextView::new("Ctrl+F: search  j/k or Arrows: preview  Esc: cancel")),
         );
 
     let state_apply = Arc::clone(state);
@@ -433,11 +495,15 @@ fn open_theme_picker(s: &mut Cursive, state: &SharedState) {
                 let _ = s.focus_name("pw");
                 return;
             };
-            let (cfg_path, target_user) = {
+            let (cfg_path, target_user, notice_gen) = {
                 let mut st = state_save.lock().unwrap();
                 st.active_theme = name.clone();
                 request_preview(&st, &name, false);
-                (st.config_path.clone(), st.user.clone())
+                (
+                    st.config_path.clone(),
+                    st.user.clone(),
+                    Arc::clone(&st.theme_notice_gen),
+                )
             };
             let status_msg = match cfg_path {
                 Some(path) => match persist_theme(&path, &name, Some(&target_user)) {
@@ -447,10 +513,11 @@ fn open_theme_picker(s: &mut Cursive, state: &SharedState) {
                 None => format!("Theme applied ({name}); no config path available"),
             };
             s.pop_layer();
-            set_status(s, &status_msg);
+            show_theme_notice(s, &notice_gen, &status_msg);
             let _ = s.focus_name("pw");
         })
         .button("Refresh", move |s| {
+            let notice_gen = Arc::clone(&state_refresh.lock().unwrap().theme_notice_gen);
             let status = match refresh_kitten_cache() {
                 Ok(()) => {
                     let reloaded = discover_themes();
@@ -466,7 +533,7 @@ fn open_theme_picker(s: &mut Cursive, state: &SharedState) {
                 }
                 Err(err) => format!("Refresh failed: {err}"),
             };
-            set_status(s, &status);
+            show_theme_notice(s, &notice_gen, &status);
             s.call_on_name("picker_count", |v: &mut TextView| {
                 v.set_content(status);
             });
@@ -481,14 +548,18 @@ fn open_theme_picker(s: &mut Cursive, state: &SharedState) {
         });
 
     let state_esc = Arc::clone(state);
-    let wrapped = OnEventView::new(dialog).on_event(Event::Key(Key::Esc), move |s| {
-        {
-            let st = state_esc.lock().unwrap();
-            request_preview(&st, &initial_for_esc, false);
-        }
-        s.pop_layer();
-        let _ = s.focus_name("pw");
-    });
+    let wrapped = OnEventView::new(dialog)
+        .on_event(Event::CtrlChar('f'), |s| {
+            let _ = s.focus_name("picker_search");
+        })
+        .on_event(Event::Key(Key::Esc), move |s| {
+            {
+                let st = state_esc.lock().unwrap();
+                request_preview(&st, &initial_for_esc, false);
+            }
+            s.pop_layer();
+            let _ = s.focus_name("pw");
+        });
 
     s.add_layer(wrapped);
 
@@ -532,7 +603,8 @@ fn main() -> std::io::Result<()> {
 
     let themes = discover_themes();
     let active_theme = opts.theme.unwrap_or_else(|| cfg.theme.clone());
-    let preview_tx = spawn_preview_worker(siv.cb_sink().clone());
+    let theme_notice_gen = Arc::new(AtomicU64::new(0));
+    let preview_tx = spawn_preview_worker(siv.cb_sink().clone(), Arc::clone(&theme_notice_gen));
 
     let state: SharedState = Arc::new(Mutex::new(AppState {
         cfg: cfg.clone(),
@@ -543,6 +615,7 @@ fn main() -> std::io::Result<()> {
         failed_attempts: 0,
         auth_in_flight: false,
         unlocked: false,
+        theme_notice_gen,
         preview_tx: preview_tx.clone(),
     }));
 
@@ -580,21 +653,39 @@ fn main() -> std::io::Result<()> {
             ),
     );
 
-    layout.add_child(TextView::new("").with_name("status"));
-
-    if cfg.ui.show_theme_hint {
-        layout.add_child(TextView::new("Ctrl+T: next theme  Ctrl+P: theme picker"));
-    }
-
+    let mut screen = LinearLayout::vertical();
     if cfg.ui.borders {
-        siv.add_layer(Dialog::around(layout).title(cfg.ui.title));
+        screen.add_child(Dialog::around(layout).title(cfg.ui.title));
     } else {
         let mut bare = LinearLayout::vertical()
             .child(TextView::new(cfg.ui.title))
             .child(DummyView);
         bare.add_child(layout);
-        siv.add_layer(bare);
+        screen.add_child(bare);
     }
+
+    // Status lines appear beneath the password box: auth_status persists, theme_notice auto-clears after 3s.
+    screen.add_child(
+        TextView::new("")
+            .h_align(HAlign::Center)
+            .with_name("auth_status")
+            .fixed_height(1),
+    );
+    screen.add_child(
+        TextView::new("")
+            .h_align(HAlign::Center)
+            .with_name("theme_notice")
+            .fixed_height(1),
+    );
+
+    if cfg.ui.show_theme_hint {
+        screen.add_child(
+            TextView::new("Ctrl+T: next theme  Ctrl+P: theme picker")
+                .h_align(HAlign::Center),
+        );
+    }
+
+    siv.add_layer(screen);
 
     let state_cycle = Arc::clone(&state);
     siv.add_global_callback(Event::CtrlChar('t'), move |s| {

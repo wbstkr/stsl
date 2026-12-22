@@ -63,14 +63,36 @@ To fetch or update the full 300+ theme list from `kovidgoyal/kitty-themes`, eith
 - **`Ctrl+U`**: Clear password field
 - **`Ctrl+T`**: Cycle to the next theme
 - **`Ctrl+P`**: Open the searchable **Theme Picker** dialog
+  - `Ctrl+F`: Jump straight to the **Search** bar
+  - `Enter` (in Search): Leave the search bar and focus the theme list
   - `Up`/`Down` or `j`/`k`: Live-preview the highlighted theme across the entire `kitty` window
-  - Type in **Search** or click **Filter** (`All` / `Dark` / `Light`) to narrow themes
+  - Click **Filter** (`All` / `Dark` / `Light`) to narrow themes
   - **Apply**: Use theme for this session
   - **Save Default**: Persist `theme = "..."` to `config.toml` (preserving comments)
   - **Refresh**: Update kitty's theme cache
   - **Cancel** / `Esc`: Revert to the previous theme
 
+Status messages appear **underneath** the password box: authentication status persists, while theme notices (save/apply/refresh/cycle) automatically clear after 3 seconds.
+
 ## Building & Installation
+
+### Option 1: Install script (Arch, Debian/Ubuntu, Fedora, openSUSE)
+
+Installs `kitty`, `cage`, and PAM headers, builds `stsl`, and installs both binaries:
+
+```sh
+./install.sh          # installs to /usr/local/bin
+./install.sh --user   # installs to ~/.local/bin
+```
+
+### Option 2: Arch Linux `PKGBUILD`
+
+```sh
+cd packaging/arch
+makepkg -si
+```
+
+### Option 3: Manual build
 
 Build dependency: `libpam0g-dev` (Debian/Ubuntu) or `pam` (Arch/Fedora). `libclang` / `bindgen` is **not** required.
 
