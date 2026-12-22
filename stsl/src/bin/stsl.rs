@@ -240,6 +240,10 @@ fn run_raw_tty_on_vt(
     }
 }
 
+fn with_ctx<T>(step: &str, res: io::Result<T>) -> io::Result<T> {
+    res.map_err(|err| io::Error::new(err.kind(), format!("{step}: {err}")))
+}
+
 fn run_vt_mode(
     opts: &Options,
     cfg: &Config,
@@ -248,14 +252,17 @@ fn run_vt_mode(
     resolved_cfg_path: Option<&Path>,
     initial_theme: &str,
 ) -> io::Result<()> {
-    let console = vt::Console::acquire()?;
-    let target = console.try_new_vt()?;
+    let console = with_ctx("acquire VT console", vt::Console::acquire())?;
+    let target = with_ctx("allocate free VT (VT_OPENQRY)", console.try_new_vt())?;
     let vt_num = target.number();
 
-    let runtime_dir = RuntimeDir::create_for_user(
-        target_user.runtime_dir.as_deref(),
-        target_user.uid,
-        target_user.gid,
+    let runtime_dir = with_ctx(
+        "create runtime dir",
+        RuntimeDir::create_for_user(
+            target_user.runtime_dir.as_deref(),
+            target_user.uid,
+            target_user.gid,
+        ),
     )?;
     let unlock_file = runtime_dir.unlock_file_path();
     let interface_args = build_interface_args(
@@ -267,7 +274,10 @@ fn run_vt_mode(
 
     let want_cage = !opts.tty && cfg.kitty.use_cage;
     let initial_theme_conf = if want_cage {
-        prepare_initial_theme(&runtime_dir, cfg, target_user, initial_theme)?
+        with_ctx(
+            "prepare initial theme",
+            prepare_initial_theme(&runtime_dir, cfg, target_user, initial_theme),
+        )?
     } else {
         None
     };
@@ -276,81 +286,91 @@ fn run_vt_mode(
 
     let cage_fallback_note: Option<String> =
         console.on_vt_locked(&target, || -> io::Result<Option<String>> {
-        let stream = target.stream()?;
-        if user::is_elevated() {
-            let _ = stream.chown(target_user.uid, target_user.gid);
-        }
+            let mut note: Option<String> = None;
 
-        let mut note: Option<String> = None;
-
-        if want_cage && kitty::binary_exists("cage") && kitty::binary_exists("kitty") {
-            let socket_url = runtime_dir.socket_url();
-            let plan = kitty::build_launch_plan(&LaunchOptions {
-                cfg: &cfg.kitty,
-                use_cage: true,
-                fullscreen: false,
-                socket_url: &socket_url,
-                initial_theme_conf: initial_theme_conf.as_deref(),
-                interface_path,
-                interface_args: &interface_args,
-            });
-
-            let fd = stream.as_raw_fd();
-            let (stdin, stdout) = clone_fd_pair(&stream)?;
-            let stderr = match File::create(&cage_log_path) {
-                Ok(f) => {
-                    let _ = user::chown_path(&cage_log_path, target_user.uid, target_user.gid);
-                    Stdio::from(f)
+            if want_cage && kitty::binary_exists("cage") && kitty::binary_exists("kitty") {
+                let stream = with_ctx("open target VT for cage", target.stream())?;
+                if user::is_elevated() {
+                    let _ = stream.chown(target_user.uid, target_user.gid);
                 }
-                Err(_) => Stdio::null(),
-            };
 
-            let mut cmd = plan.to_command();
-            cmd.stdin(stdin).stdout(stdout).stderr(stderr);
-            configure_bare_vt_env(&mut cmd, target_user, vt_num);
+                let socket_url = runtime_dir.socket_url();
+                let plan = kitty::build_launch_plan(&LaunchOptions {
+                    cfg: &cfg.kitty,
+                    use_cage: true,
+                    fullscreen: false,
+                    socket_url: &socket_url,
+                    initial_theme_conf: initial_theme_conf.as_deref(),
+                    interface_path,
+                    interface_args: &interface_args,
+                });
 
-            let drop_target = target_user.clone();
-            let cage_status = unsafe {
-                cmd.pre_exec(move || {
-                    vt::set_controlling_tty(fd)?;
-                    user::drop_privileges(&drop_target)?;
-                    Ok(())
-                })
-                .spawn()
-                .and_then(|mut child| child.wait())
-            };
+                let fd = stream.as_raw_fd();
+                let (stdin, stdout) = with_ctx("dup VT fds for cage", clone_fd_pair(&stream))?;
+                let stderr = match File::create(&cage_log_path) {
+                    Ok(f) => {
+                        let _ = user::chown_path(&cage_log_path, target_user.uid, target_user.gid);
+                        Stdio::from(f)
+                    }
+                    Err(_) => Stdio::null(),
+                };
 
-            match cage_status {
-                Ok(status) if status.success() && unlock_file.exists() => return Ok(None),
-                Ok(status) => {
-                    let log = fs::read_to_string(&cage_log_path).unwrap_or_default();
-                    let detail = log.lines().rev().take(8).collect::<Vec<_>>();
-                    let mut reversed = detail;
-                    reversed.reverse();
-                    note = Some(format!(
-                        "cage exited without unlocking ({status}); fell back to raw TTY.\n{}",
-                        reversed.join("\n")
-                    ));
+                let mut cmd = plan.to_command();
+                cmd.stdin(stdin).stdout(stdout).stderr(stderr);
+                configure_bare_vt_env(&mut cmd, target_user, vt_num);
+
+                let drop_target = target_user.clone();
+                let cage_status = unsafe {
+                    cmd.pre_exec(move || {
+                        vt::set_controlling_tty(fd)?;
+                        user::drop_privileges(&drop_target)?;
+                        Ok(())
+                    })
+                    .spawn()
+                    .and_then(|mut child| child.wait())
+                };
+
+                drop(stream);
+
+                match cage_status {
+                    Ok(status) if status.success() && unlock_file.exists() => return Ok(None),
+                    Ok(status) => {
+                        let log = fs::read_to_string(&cage_log_path).unwrap_or_default();
+                        let detail = log.lines().rev().take(8).collect::<Vec<_>>();
+                        let mut reversed = detail;
+                        reversed.reverse();
+                        note = Some(format!(
+                            "cage exited without unlocking ({status}); fell back to raw TTY.\n{}",
+                            reversed.join("\n")
+                        ));
+                    }
+                    Err(err) => {
+                        note = Some(format!(
+                            "Failed to start cage ({err}); fell back to raw TTY."
+                        ));
+                    }
                 }
-                Err(err) => {
-                    note = Some(format!(
-                        "Failed to start cage ({err}); fell back to raw TTY."
-                    ));
-                }
+            } else if want_cage {
+                note = Some("cage or kitty not found on $PATH; fell back to raw TTY.".to_string());
             }
-        } else if want_cage {
-            note = Some("cage or kitty not found on $PATH; fell back to raw TTY.".to_string());
-        }
 
-        run_raw_tty_on_vt(
-            &stream,
-            target_user,
-            interface_path,
-            &interface_args,
-            &unlock_file,
-        )?;
-        Ok(note)
-    })?;
+            // Reopen the target VT cleanly in case cage/libseat revoked or altered the previous fd.
+            let tty_stream = with_ctx("open target VT for raw TTY fallback", target.stream())?;
+            if user::is_elevated() {
+                let _ = tty_stream.chown(target_user.uid, target_user.gid);
+            }
+            with_ctx(
+                "run raw TTY interface",
+                run_raw_tty_on_vt(
+                    &tty_stream,
+                    target_user,
+                    interface_path,
+                    &interface_args,
+                    &unlock_file,
+                ),
+            )?;
+            Ok(note)
+        })?;
 
     if let Some(note) = cage_fallback_note {
         eprintln!("{note}");

@@ -47,7 +47,37 @@ pub struct Inner {
 
 impl Inner {
     pub fn acquire() -> std::io::Result<Self> {
-        File::open("/dev/console").map(|f| Self { f })
+        let mut last_err = None;
+        for path in ["/dev/tty0", "/dev/console"] {
+            match File::open(path) {
+                Ok(f) => {
+                    let candidate = Self { f };
+                    // Verify this fd actually supports VT ioctls (e.g. skip redirected /dev/console).
+                    let mut s = sys::vt_stat::default();
+                    let ret = unsafe {
+                        libc::ioctl(
+                            candidate.fd(),
+                            sys::VT_GETSTATE,
+                            &mut s as *mut sys::vt_stat,
+                        )
+                    };
+                    if ret != -1 {
+                        return Ok(candidate);
+                    }
+                    last_err = Some(std::io::Error::new(
+                        std::io::Error::last_os_error().kind(),
+                        format!("{path} VT_GETSTATE failed: {}", std::io::Error::last_os_error()),
+                    ));
+                }
+                Err(err) => {
+                    last_err = Some(std::io::Error::new(
+                        err.kind(),
+                        format!("open {path}: {err}"),
+                    ));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("no VT console device available")))
     }
 
     pub fn fd(&self) -> i32 {
@@ -264,11 +294,15 @@ impl<'vt> VtStream<'vt> {
     }
 
     pub fn from_vt(vt: &'vt Vt) -> std::io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+
         let path = format!("/dev/tty{}", vt.number.0);
         let file = std::fs::OpenOptions::new()
             .write(true)
             .read(true)
-            .open(path)?;
+            .custom_flags(libc::O_NOCTTY)
+            .open(&path)
+            .map_err(|err| std::io::Error::new(err.kind(), format!("open {path}: {err}")))?;
 
         Ok(Self::with_file(file))
     }
