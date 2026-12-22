@@ -160,6 +160,21 @@ pub fn drop_privileges(target: &TargetUser) -> io::Result<()> {
     Ok(())
 }
 
+/// Align real, effective, and saved IDs to root in a forked child that invokes a trusted
+/// system tool (such as `systemd-run`) when `stsl` is running `setuid` root.
+pub fn promote_to_root() -> io::Result<()> {
+    if !is_elevated() {
+        return Ok(());
+    }
+    if unsafe { libc::setresgid(0, 0, 0) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::setresuid(0, 0, 0) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Change ownership of a file or directory when running with effective root privileges.
 pub fn chown_path(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     if !is_elevated() {

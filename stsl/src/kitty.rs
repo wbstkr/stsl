@@ -165,16 +165,21 @@ pub fn build_launch_plan(opts: &LaunchOptions<'_>) -> LaunchPlan {
     }
 }
 
-/// Check whether a binary exists on `$PATH` (or as a direct executable path).
-pub fn binary_exists(bin: &str) -> bool {
+/// Resolve a binary name on `$PATH` (or a direct path) to a concrete file path.
+pub fn resolve_binary(bin: &str) -> Option<PathBuf> {
     let candidate = Path::new(bin);
     if candidate.components().count() > 1 {
-        return candidate.is_file();
+        return candidate.is_file().then(|| candidate.to_path_buf());
     }
-    let Some(paths) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&paths).any(|dir| dir.join(bin).is_file())
+    let paths = env::var_os("PATH")?;
+    env::split_paths(&paths)
+        .map(|dir| dir.join(bin))
+        .find(|p| p.is_file())
+}
+
+/// Check whether a binary exists on `$PATH` (or as a direct executable path).
+pub fn binary_exists(bin: &str) -> bool {
+    resolve_binary(bin).is_some()
 }
 
 /// Verify required runtime dependencies are installed before launching.

@@ -244,6 +244,157 @@ fn with_ctx<T>(step: &str, res: io::Result<T>) -> io::Result<T> {
     res.map_err(|err| io::Error::new(err.kind(), format!("{step}: {err}")))
 }
 
+const DEFAULT_SYSTEM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/bin";
+
+fn find_systemd_run() -> Option<PathBuf> {
+    if !Path::new("/run/systemd/system").is_dir() {
+        return None;
+    }
+    ["/usr/bin/systemd-run", "/bin/systemd-run"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+fn resolve_system_binary(name: &str) -> Option<PathBuf> {
+    if user::is_setuid() {
+        for dir in ["/usr/local/bin", "/usr/bin", "/bin"] {
+            let candidate = Path::new(dir).join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        return None;
+    }
+    kitty::resolve_binary(name)
+}
+
+struct SystemdSessionOptions<'a> {
+    unit_name: &'a str,
+    target_user: &'a TargetUser,
+    vt_num: i32,
+    cage_log_path: &'a Path,
+    path_env: &'a str,
+    cage_program: &'a Path,
+    cage_args: &'a [String],
+}
+
+fn build_systemd_run_args(opts: &SystemdSessionOptions<'_>) -> Vec<String> {
+    let mut args = vec![
+        "--wait".to_string(),
+        "--collect".to_string(),
+        "--quiet".to_string(),
+        format!("--unit={}", opts.unit_name),
+        format!("--uid={}", opts.target_user.uid),
+        format!("--gid={}", opts.target_user.gid),
+        "-p".to_string(),
+        "PAMName=login".to_string(),
+        "-p".to_string(),
+        format!("TTYPath=/dev/tty{}", opts.vt_num),
+        "-p".to_string(),
+        "TTYReset=yes".to_string(),
+        "-p".to_string(),
+        "TTYVHangup=yes".to_string(),
+        "-p".to_string(),
+        "StandardInput=tty-fail".to_string(),
+        "-p".to_string(),
+        "StandardOutput=null".to_string(),
+        "-p".to_string(),
+        format!("StandardError=file:{}", opts.cage_log_path.display()),
+        "-E".to_string(),
+        "XDG_SESSION_TYPE=wayland".to_string(),
+        "-E".to_string(),
+        format!("HOME={}", opts.target_user.home.display()),
+        "-E".to_string(),
+        format!("USER={}", opts.target_user.name),
+        "-E".to_string(),
+        format!("LOGNAME={}", opts.target_user.name),
+        "-E".to_string(),
+        format!("PATH={}", opts.path_env),
+    ];
+
+    if let Some(rt) = &opts.target_user.runtime_dir {
+        args.push("-E".to_string());
+        args.push(format!("XDG_RUNTIME_DIR={}", rt.display()));
+    }
+
+    args.push("--".to_string());
+    args.push(opts.cage_program.to_string_lossy().into_owned());
+    args.extend(opts.cage_args.iter().cloned());
+    args
+}
+
+fn format_cage_failure(status: std::process::ExitStatus, launcher_stderr: &str, cage_log: &str) -> String {
+    let mut lines = vec![format!(
+        "cage exited without unlocking ({status}); fell back to raw TTY."
+    )];
+
+    let launcher_trim = launcher_stderr.trim();
+    if !launcher_trim.is_empty() {
+        lines.push(format!("systemd-run: {launcher_trim}"));
+    }
+
+    let mut tail: Vec<&str> = cage_log.lines().rev().take(10).collect();
+    tail.reverse();
+    if !tail.is_empty() {
+        lines.extend(tail.into_iter().map(str::to_string));
+    }
+
+    lines.join("\n")
+}
+
+fn run_cage_in_systemd_session(
+    systemd_run: &Path,
+    target_user: &TargetUser,
+    vt_num: i32,
+    cage_log_path: &Path,
+    plan: &kitty::LaunchPlan,
+) -> io::Result<(std::process::ExitStatus, String)> {
+    // Pre-create the log file owned by the target user so both systemd and cage can write/read it.
+    if let Ok(file) = File::create(cage_log_path) {
+        let _ = fs::set_permissions(cage_log_path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+        let _ = user::chown_path(cage_log_path, target_user.uid, target_user.gid);
+        drop(file);
+    }
+
+    let cage_program = resolve_system_binary(&plan.program)
+        .unwrap_or_else(|| PathBuf::from(&plan.program));
+    let path_env = if user::is_setuid() {
+        DEFAULT_SYSTEM_PATH.to_string()
+    } else {
+        std::env::var("PATH")
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_SYSTEM_PATH.to_string())
+    };
+    let unit_name = format!("stsl-cage-{}", std::process::id());
+    let args = build_systemd_run_args(&SystemdSessionOptions {
+        unit_name: &unit_name,
+        target_user,
+        vt_num,
+        cage_log_path,
+        path_env: &path_env,
+        cage_program: &cage_program,
+        cage_args: &plan.args,
+    });
+
+    let mut cmd = Command::new(systemd_run);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("XDG_SESSION_ID");
+
+    let output = unsafe {
+        cmd.pre_exec(user::promote_to_root)
+            .spawn()
+            .and_then(|child| child.wait_with_output())?
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    Ok((output.status, stderr))
+}
+
 fn run_vt_mode(
     opts: &Options,
     cfg: &Config,
@@ -289,11 +440,6 @@ fn run_vt_mode(
             let mut note: Option<String> = None;
 
             if want_cage && kitty::binary_exists("cage") && kitty::binary_exists("kitty") {
-                let stream = with_ctx("open target VT for cage", target.stream())?;
-                if user::is_elevated() {
-                    let _ = stream.chown(target_user.uid, target_user.gid);
-                }
-
                 let socket_url = runtime_dir.socket_url();
                 let plan = kitty::build_launch_plan(&LaunchOptions {
                     cfg: &cfg.kitty,
@@ -305,44 +451,55 @@ fn run_vt_mode(
                     interface_args: &interface_args,
                 });
 
-                let fd = stream.as_raw_fd();
-                let (stdin, stdout) = with_ctx("dup VT fds for cage", clone_fd_pair(&stream))?;
-                let stderr = match File::create(&cage_log_path) {
-                    Ok(f) => {
-                        let _ = user::chown_path(&cage_log_path, target_user.uid, target_user.gid);
-                        Stdio::from(f)
+                let cage_result = if let Some(systemd_run) = find_systemd_run() {
+                    // Launch cage in a fresh systemd-logind session on /dev/tty<N> so libseat
+                    // does not collide with Hyprland/caller's active logind session.
+                    run_cage_in_systemd_session(
+                        &systemd_run,
+                        target_user,
+                        vt_num,
+                        &cage_log_path,
+                        &plan,
+                    )
+                } else {
+                    let stream = with_ctx("open target VT for cage", target.stream())?;
+                    if user::is_elevated() {
+                        let _ = stream.chown(target_user.uid, target_user.gid);
                     }
-                    Err(_) => Stdio::null(),
+
+                    let fd = stream.as_raw_fd();
+                    let (stdin, stdout) = with_ctx("dup VT fds for cage", clone_fd_pair(&stream))?;
+                    let stderr = match File::create(&cage_log_path) {
+                        Ok(f) => {
+                            let _ = user::chown_path(&cage_log_path, target_user.uid, target_user.gid);
+                            Stdio::from(f)
+                        }
+                        Err(_) => Stdio::null(),
+                    };
+
+                    let mut cmd = plan.to_command();
+                    cmd.stdin(stdin).stdout(stdout).stderr(stderr);
+                    configure_bare_vt_env(&mut cmd, target_user, vt_num);
+
+                    let drop_target = target_user.clone();
+                    let status = unsafe {
+                        cmd.pre_exec(move || {
+                            vt::set_controlling_tty(fd)?;
+                            user::drop_privileges(&drop_target)?;
+                            Ok(())
+                        })
+                        .spawn()
+                        .and_then(|mut child| child.wait())
+                    };
+                    drop(stream);
+                    status.map(|s| (s, String::new()))
                 };
 
-                let mut cmd = plan.to_command();
-                cmd.stdin(stdin).stdout(stdout).stderr(stderr);
-                configure_bare_vt_env(&mut cmd, target_user, vt_num);
-
-                let drop_target = target_user.clone();
-                let cage_status = unsafe {
-                    cmd.pre_exec(move || {
-                        vt::set_controlling_tty(fd)?;
-                        user::drop_privileges(&drop_target)?;
-                        Ok(())
-                    })
-                    .spawn()
-                    .and_then(|mut child| child.wait())
-                };
-
-                drop(stream);
-
-                match cage_status {
-                    Ok(status) if status.success() && unlock_file.exists() => return Ok(None),
-                    Ok(status) => {
+                match cage_result {
+                    Ok((status, _)) if status.success() && unlock_file.exists() => return Ok(None),
+                    Ok((status, launcher_stderr)) => {
                         let log = fs::read_to_string(&cage_log_path).unwrap_or_default();
-                        let detail = log.lines().rev().take(8).collect::<Vec<_>>();
-                        let mut reversed = detail;
-                        reversed.reverse();
-                        note = Some(format!(
-                            "cage exited without unlocking ({status}); fell back to raw TTY.\n{}",
-                            reversed.join("\n")
-                        ));
+                        note = Some(format_cage_failure(status, &launcher_stderr, &log));
                     }
                     Err(err) => {
                         note = Some(format!(
@@ -484,4 +641,59 @@ fn main() -> io::Result<()> {
         resolved_cfg_path.as_deref(),
         effective_theme,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn builds_systemd_run_session_args() {
+        let target_user = TargetUser {
+            name: "omar".to_string(),
+            uid: 1000,
+            gid: 1000,
+            home: PathBuf::from("/home/omar"),
+            runtime_dir: Some(PathBuf::from("/run/user/1000")),
+        };
+        let cage_args = vec!["--".to_string(), "kitty".to_string(), "-e".to_string(), "stsl-interface".to_string()];
+        let args = build_systemd_run_args(&SystemdSessionOptions {
+            unit_name: "stsl-cage-42",
+            target_user: &target_user,
+            vt_num: 3,
+            cage_log_path: Path::new("/run/user/1000/stsl-1000-42/cage.log"),
+            path_env: "/usr/local/bin:/usr/bin:/bin",
+            cage_program: Path::new("/usr/bin/cage"),
+            cage_args: &cage_args,
+        });
+
+        assert!(args.contains(&"--wait".to_string()));
+        assert!(args.contains(&"--collect".to_string()));
+        assert!(args.contains(&"--unit=stsl-cage-42".to_string()));
+        assert!(args.contains(&"--uid=1000".to_string()));
+        assert!(args.contains(&"--gid=1000".to_string()));
+        assert!(args.contains(&"PAMName=login".to_string()));
+        assert!(args.contains(&"TTYPath=/dev/tty3".to_string()));
+        assert!(args.contains(&"TTYReset=yes".to_string()));
+        assert!(args.contains(&"TTYVHangup=yes".to_string()));
+        assert!(args.contains(&"StandardInput=tty-fail".to_string()));
+        assert!(args.contains(&"StandardOutput=null".to_string()));
+        assert!(args.contains(&"StandardError=file:/run/user/1000/stsl-1000-42/cage.log".to_string()));
+        assert!(args.contains(&"XDG_SESSION_TYPE=wayland".to_string()));
+        assert!(args.contains(&"XDG_RUNTIME_DIR=/run/user/1000".to_string()));
+        assert!(!args.iter().any(|a| a.starts_with("XDG_SESSION_ID=") || a.starts_with("WAYLAND_DISPLAY=")));
+        assert_eq!(
+            &args[args.len() - 6..],
+            &["--", "/usr/bin/cage", "--", "kitty", "-e", "stsl-interface"]
+        );
+    }
+
+    #[test]
+    fn formats_cage_failure_with_systemd_and_cage_logs() {
+        let status = std::process::ExitStatus::from_raw(1 << 8);
+        let msg = format_cage_failure(status, "Failed to start transient service unit\n", "line1\nline2\n");
+        assert!(msg.contains("systemd-run: Failed to start transient service unit"));
+        assert!(msg.contains("line1\nline2"));
+    }
 }
