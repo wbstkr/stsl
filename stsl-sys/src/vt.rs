@@ -49,15 +49,15 @@ impl Console {
         Inner::acquire().map(|inner| Self { inner })
     }
 
-    pub fn current_vt(&self) -> Vt {
+    pub fn current_vt(&self) -> Vt<'_> {
         self.inner.get_current_vt()
     }
 
-    pub fn new_vt(&self) -> Vt {
+    pub fn new_vt(&self) -> Vt<'_> {
         self.inner.get_next_vt(self)
     }
 
-    pub fn lock_switch(&self) -> VtLockGuard {
+    pub fn lock_switch(&self) -> VtLockGuard<'_> {
         VtLockGuard::acquire(self)
     }
 
@@ -115,7 +115,7 @@ impl<'c, 'vt> Drop for VtSwitchGuard<'c, 'vt> {
 }
 
 trait IoctlConsole {
-    fn get_current_vt(&self) -> Vt;
+    fn get_current_vt(&self) -> Vt<'_>;
     fn get_next_vt<'c>(&self, console: &'c Console) -> Vt<'c>;
     fn activate(&self, vt: &Vt);
     fn wait_active(&self, vt: &Vt);
@@ -125,7 +125,7 @@ trait IoctlConsole {
 }
 
 impl IoctlConsole for Inner {
-    fn get_current_vt(&self) -> Vt {
+    fn get_current_vt(&self) -> Vt<'_> {
         use std::convert::TryInto;
 
         let mut s = sys::vt_stat::default();
@@ -180,7 +180,9 @@ impl IoctlConsole for Inner {
 
     unsafe fn disallocate(&self, vt: &Vt) {
         let n: libc::c_int = vt.number.0;
-        libc::ioctl(self.fd(), sys::VT_DISALLOCATE.into(), n);
+        unsafe {
+            libc::ioctl(self.fd(), sys::VT_DISALLOCATE.into(), n);
+        }
     }
 }
 
@@ -208,7 +210,7 @@ impl<'c> Vt<'c> {
         }
     }
 
-    pub fn stream(&self) -> std::io::Result<VtStream> {
+    pub fn stream(&self) -> std::io::Result<VtStream<'_>> {
         VtStream::from_vt(self)
     }
 }

@@ -4,7 +4,7 @@ on:
   release:
     types:
       - created
-    
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -12,15 +12,15 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v4
     - name: Install OS dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libpam0g libpam0g-dev
+        sudo apt-get install -y libpam0g libpam0g-dev libclang-dev
     - name: Generate cargo lockfile
       run: cargo generate-lockfile
     - name: Cache cargo
-      uses: actions/cache@v2
+      uses: actions/cache@v4
       env:
         cache-name: cargo-target-dir
       with:
@@ -30,14 +30,9 @@ jobs:
     - name: Build and archive
       run: |
         cargo build --release --verbose
-        tar -cf spookylock-linux.tar.gz ./target/release/spookylock ./target/release/spookylock-interface
+        tar -czf stsl-linux.tar.gz ./target/release/stsl ./target/release/stsl-interface
     - name: Upload artifact
-      id: upload-release-asset 
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      id: upload-release-asset
+      uses: softprops/action-gh-release@v2
       with:
-        upload_url: ${{ github.event.release.upload_url }}
-        asset_path: ./spookylock-linux.tar.gz
-        asset_name: spookylock-linux.tar.gz
-        asset_content_type: application/gzip
+        files: ./stsl-linux.tar.gz

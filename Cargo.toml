@@ -1,6 +1,7 @@
 [workspace]
+resolver = "2"
 
 members = [
-	"spookylock-sys",
-	"spookylock",
+    "stsl-sys",
+    "stsl",
 ]

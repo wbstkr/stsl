@@ -1,13 +1,12 @@
 [package]
-name = "spookylock-sys"
+name = "stsl-sys"
 version = "0.1.1"
 authors = ["toshokan <toshokan@shojigate.net>"]
 license = "MIT OR Apache-2.0"
-edition = "2018"
+edition = "2024"
 
 [build-dependencies]
-bindgen = "^0.52"
-cc = "1.0"
+bindgen = "0.73"
 
 [dependencies]
-libc = "0.2.66"
+libc = "0.2"

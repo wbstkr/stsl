@@ -1,0 +1,26 @@
+[package]
+name = "stsl"
+version = "0.2.0"
+authors = ["toshokan <toshokan@shojigate.net>"]
+license = "MIT OR Apache-2.0"
+edition = "2024"
+
+[[bin]]
+name = "stsl"
+path = "src/bin/stsl.rs"
+
+[[bin]]
+name = "stsl-interface"
+path = "src/bin/stsl-interface.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+cursive = { version = "0.21", default-features = false, features = ["crossterm-backend"] }
+libc = "0.2"
+pam-client2 = { version = "0.5", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+stsl-sys = { path = "../stsl-sys" }
+toml = "1.2"
+toml_edit = "0.25"
+zip = { version = "9.10", default-features = false, features = ["deflate"] }

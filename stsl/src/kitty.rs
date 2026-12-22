@@ -1,0 +1,212 @@
+use crate::config::KittyConfig;
+use std::env;
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// RAII private runtime directory (`0700`) for kitty's remote-control socket and temporary theme conf.
+pub struct RuntimeDir {
+    path: PathBuf,
+}
+
+impl RuntimeDir {
+    pub fn create() -> io::Result<Self> {
+        let base = env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(env::temp_dir);
+
+        let uid = unsafe { libc::geteuid() };
+        let pid = std::process::id();
+        let path = base.join(format!("stsl-{uid}-{pid}"));
+
+        if path.exists() {
+            let _ = fs::remove_dir_all(&path);
+        }
+        fs::create_dir_all(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn socket_path(&self) -> PathBuf {
+        self.path.join("kitty.sock")
+    }
+
+    pub fn socket_url(&self) -> String {
+        format!("unix:{}", self.socket_path().display())
+    }
+
+    pub fn write_private_file(&self, filename: &str, contents: &str) -> io::Result<PathBuf> {
+        let file_path = self.path.join(filename);
+        fs::write(&file_path, contents)?;
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600))?;
+        Ok(file_path)
+    }
+}
+
+impl Drop for RuntimeDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchPlan {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl LaunchPlan {
+    pub fn to_command(&self) -> Command {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args);
+        cmd
+    }
+}
+
+pub struct LaunchOptions<'a> {
+    pub cfg: &'a KittyConfig,
+    pub use_cage: bool,
+    pub socket_url: &'a str,
+    pub initial_theme_conf: Option<&'a Path>,
+    pub interface_path: &'a Path,
+    pub interface_args: &'a [String],
+}
+
+/// Build the argv plan to launch `stsl-interface` inside `kitty` (optionally wrapped in `cage`).
+pub fn build_launch_plan(opts: &LaunchOptions<'_>) -> LaunchPlan {
+    let mut kitty_args = vec![
+        "--title".to_string(),
+        "stsl".to_string(),
+        "--start-as=fullscreen".to_string(),
+        "--listen-on".to_string(),
+        opts.socket_url.to_string(),
+        "--override".to_string(),
+        "allow_remote_control=socket-only".to_string(),
+        "--override".to_string(),
+        "remote_control_password=\"\" set-colors".to_string(),
+    ];
+
+    if let Some(theme_conf) = opts.initial_theme_conf {
+        kitty_args.push("--override".to_string());
+        kitty_args.push(format!("include {}", theme_conf.display()));
+    }
+
+    kitty_args.extend(opts.cfg.kitty_args.iter().cloned());
+    kitty_args.push("-e".to_string());
+    kitty_args.push(opts.interface_path.to_string_lossy().into_owned());
+    kitty_args.extend(opts.interface_args.iter().cloned());
+
+    if opts.use_cage {
+        let mut args = opts.cfg.cage_args.clone();
+        args.push("--".to_string());
+        args.push("kitty".to_string());
+        args.extend(kitty_args);
+        LaunchPlan {
+            program: "cage".to_string(),
+            args,
+        }
+    } else {
+        LaunchPlan {
+            program: "kitty".to_string(),
+            args: kitty_args,
+        }
+    }
+}
+
+/// Check whether a binary exists on `$PATH` (or as a direct executable path).
+pub fn binary_exists(bin: &str) -> bool {
+    let candidate = Path::new(bin);
+    if candidate.components().count() > 1 {
+        return candidate.is_file();
+    }
+    let Some(paths) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&paths).any(|dir| dir.join(bin).is_file())
+}
+
+/// Verify required runtime dependencies are installed before launching.
+pub fn check_runtime_deps(use_cage: bool) -> io::Result<()> {
+    if !binary_exists("kitty") {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "`kitty` was not found on $PATH. Install kitty to run stsl.",
+        ));
+    }
+    if use_cage && !binary_exists("cage") {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "`cage` was not found on $PATH. Install cage or pass `--no-cage` (or set `use_cage = false`).",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_cage_and_kitty_plan() {
+        let cfg = KittyConfig {
+            use_cage: true,
+            cage_args: vec!["-s".to_string()],
+            kitty_args: vec!["--override".to_string(), "font_size=14".to_string()],
+            cache_age: -1,
+        };
+        let iface = Path::new("/usr/bin/stsl-interface");
+        let iface_args = vec!["--user".to_string(), "alice".to_string()];
+        let theme_path = Path::new("/run/user/1000/stsl/initial.conf");
+
+        let plan = build_launch_plan(&LaunchOptions {
+            cfg: &cfg,
+            use_cage: true,
+            socket_url: "unix:/run/user/1000/stsl/kitty.sock",
+            initial_theme_conf: Some(theme_path),
+            interface_path: iface,
+            interface_args: &iface_args,
+        });
+
+        assert_eq!(plan.program, "cage");
+        assert_eq!(plan.args[0], "-s");
+        assert_eq!(plan.args[1], "--");
+        assert_eq!(plan.args[2], "kitty");
+        assert!(plan.args.contains(&"--start-as=fullscreen".to_string()));
+        assert!(plan.args.contains(&"unix:/run/user/1000/stsl/kitty.sock".to_string()));
+        assert!(plan.args.contains(&"include /run/user/1000/stsl/initial.conf".to_string()));
+        assert!(plan.args.contains(&"font_size=14".to_string()));
+        assert_eq!(
+            &plan.args[plan.args.len() - 4..],
+            &["-e", "/usr/bin/stsl-interface", "--user", "alice"]
+        );
+    }
+
+    #[test]
+    fn builds_direct_kitty_plan_without_cage() {
+        let cfg = KittyConfig::default();
+        let iface = Path::new("stsl-interface");
+        let iface_args = vec!["--user".to_string(), "bob".to_string()];
+
+        let plan = build_launch_plan(&LaunchOptions {
+            cfg: &cfg,
+            use_cage: false,
+            socket_url: "unix:/tmp/test.sock",
+            initial_theme_conf: None,
+            interface_path: iface,
+            interface_args: &iface_args,
+        });
+
+        assert_eq!(plan.program, "kitty");
+        assert!(!plan.args.iter().any(|a| a.starts_with("include ")));
+        assert!(plan.args.contains(&"allow_remote_control=socket-only".to_string()));
+    }
+}

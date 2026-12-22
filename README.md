@@ -1,57 +1,88 @@
-# spookylock
+# stsl
 
-A simple but secure screen locker. 
+A simple, themeable screen locker forked from `spookylock` that runs inside **`kitty`** hosted by **`cage`** (with optional legacy `/dev/console` VT-locking mode via `--vt`).
 
 ## Design
 
-Unlike most simple screen lockers, spookylock works in text or
-graphical mode and prevents switching VTs when it is active. This
-design was inspired by
-[physlock](https://github.com/muennich/physlock).
+`stsl` keeps `spookylock`'s modular two-binary architecture:
 
-Unlike physlock, spookylock uses a (very simple) TUI interface rather
-than a simple password prompt. It decides which user's password will
-unlock the session through the `$USER` environment variable, rather
-than using `systemd` or `elogind`. This means it can be invoked on
-behalf of other system users. It uses the standard `system-auth` PAM
-config.
+- **`stsl`**: Launcher binary. By default, launches `kitty` fullscreen inside `cage` with a private `0700` Unix remote-control socket restricted strictly to `set-colors`. Also supports `--no-cage` (direct `kitty` launch for testing/WM rules) and `--vt` (original `/dev/console` + `VT_LOCKSWITCH` TTY lock mode).
+- **`stsl-interface`**: `cursive` TUI (using `TerminalDefault` colors and the `crossterm` backend) that authenticates the target user via PAM and wraps **`kitten themes`** for live theme previewing and switching without modifying `~/.config/kitty/kitty.conf`.
 
-Spookylock is designed with a modular architecture. It is used through
-two executables, `spookylock` and `spookylock-interface`. To lock a
-session, users invoke `spookylock`. This program's responsibility is
-to switch to a new blank controlling VT/TTY and ensure that the user
-cannot leave.
+## Runtime Dependencies
 
-It launches `spookylock-interface` on that VT to do the actual IO with
-the user. This program initializes the TUI, draws the interface, asks
-for the credentials, and communicates with PAM.
+- `kitty` (includes `kitten`) — terminal renderer and theme provider
+- `cage` — Wayland kiosk compositor (optional if using `--no-cage` or `--vt`)
+- Linux-PAM (`libpam0g` / `pam`)
 
-Once `spookylock-interface` exits successfully, suggesting a
-successful login, the parent process unlocks the VT/TTY, cleans up and
-returns the user to their session.
+## Configuration
 
-This means users can write users can write their own programs to set
-up whichever interface or authentication scheme they like (or do
-something that has nothing to do with authentication) The program will
-be invoked as `yourprogram --user <user>` where `<user>` is the
-contents of the `$USER` variable when `spookylock` is invoked.
+`stsl` reads `$XDG_CONFIG_HOME/stsl/config.toml` (falling back to `~/.config/stsl/config.toml`). Every field is optional; with no config file, `stsl` uses kitty's default color scheme and sensible defaults.
 
-If you want to change which program `spookylock` invokes you can use
-its command line options. If you want to use another program on
-`$PATH`, invoke it as `spookylock -i <yourprogram>`. If you have a
-(relative or absolute) path to an interface program instead, invoke it
-as `spookylock -r -i <path/to/yourprogram>`
+```toml
+# Any theme name from `kitten themes`, a user theme in ~/.config/kitty/themes, or "Default"
+theme = "Default"
 
-## Installation
+[kitty]
+use_cage = true
+cage_args = ["-s"]
+# kitty_args = ["--override", "background_opacity=0.9"]
+# Value passed to `kitten themes --cache-age` (-1 = offline only)
+cache_age = -1
 
-Compile the workspace with `cargo build --release`.
+[ui]
+title = "Locked"
+prompt = "Password"
+show_username = false
+input_width = 32
+borders = true
+shadow = false
+# "" hides input completely; e.g. "*" or "•" shows masked characters
+password_mask = ""
+show_theme_hint = false
 
-Copy `target/release/spookylock` and
-`target/release/spookylock-interface` to somewhere on `$PATH`. Ensure
-that `spookylock` is invoked with effective root privileges (it has to
-access `/dev/console/`). You can do this either with sudo (perhaps
-make a sudo rule to do this passwordless if you want to be able to
-lock quickly), or set the setuid bit (`chmod +s /path/to/spookylock`)
+[auth]
+# Use "common-auth" or "login" on distros without /etc/pam.d/system-auth
+pam_service = "system-auth"
+error_message = "Authentication failed"
+show_attempts = false
+```
+
+## Themes (`kitten themes`)
+
+`stsl` discovers themes offline from:
+1. `"Default"` (restores kitty's own default colors)
+2. User `.conf` files in `$XDG_CONFIG_HOME/kitty/themes` (or `~/.config/kitty/themes`)
+3. Kitty's local `themes.json` cache (if you have run `kitten themes` before)
+
+To fetch or update the full 300+ theme list from `kovidgoyal/kitty-themes`, either run `stsl --refresh-themes` or press **Refresh** inside the theme picker.
+
+### Keyboard Shortcuts
+
+- **`Enter`**: Submit password to PAM
+- **`Ctrl+U`**: Clear password field
+- **`Ctrl+T`**: Cycle to the next theme
+- **`Ctrl+P`**: Open the searchable **Theme Picker** dialog
+  - `Up`/`Down` or `j`/`k`: Live-preview the highlighted theme across the entire `kitty` window
+  - Type in **Search** or click **Filter** (`All` / `Dark` / `Light`) to narrow themes
+  - **Apply**: Use theme for this session
+  - **Save Default**: Persist `theme = "..."` to `config.toml` (preserving comments)
+  - **Refresh**: Update kitty's theme cache
+  - **Cancel** / `Esc`: Revert to the previous theme
+
+## Building & Installation
+
+Build dependencies: `libpam0g-dev` and `libclang-dev` (for `bindgen`).
+
+```sh
+cargo build --release
+```
+
+Copy `target/release/stsl` and `target/release/stsl-interface` to somewhere on `$PATH`.
+
+- **Default (`cage` + `kitty`)**: No root or `setuid` required.
+- **Direct `kitty` (no kiosk isolation)**: `stsl --no-cage`
+- **Legacy VT lock mode (`--vt`)**: Requires effective root privileges (`sudo` or `chmod +s /path/to/stsl`) to access `/dev/console`. Note that `Save Default` refuses to write `config.toml` while running as root for a non-root user.
 
 ## License
 
