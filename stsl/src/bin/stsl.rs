@@ -516,7 +516,7 @@ fn run_vt_mode(
     let cage_log_path = runtime_dir.path().join("cage.log");
 
     let cage_fallback_note: Option<String> =
-        console.on_vt_locked(&target, || -> io::Result<Option<String>> {
+        console.try_on_vt_locked(&target, || -> io::Result<Option<String>> {
             let mut note: Option<String> = None;
 
             if want_cage && kitty::binary_exists("cage") && kitty::binary_exists("kitty") {
@@ -591,10 +591,13 @@ fn run_vt_mode(
                 note = Some("cage or kitty not found on $PATH; fell back to raw TTY.".to_string());
             }
 
-            // Reopen the target VT cleanly and retry briefly in case systemd/logind/libseat is
-            // still tearing down or hanging up the VT.
-            let mut last_fallback_err = None;
-            for attempt in 0..10 {
+            // Reopen the target VT cleanly and keep retrying on transient VT errors (EIO/EPERM/EBUSY)
+            // so repeated hang-ups/flickers (e.g. pressing Ctrl+Alt+F* in raw TTY mode) can never
+            // exhaust a retry budget and bypass the lock.
+            let mut backoff = std::time::Duration::from_millis(50);
+            let max_backoff = std::time::Duration::from_millis(200);
+            loop {
+                let started = std::time::Instant::now();
                 let raw_res: Result<(), (&'static str, io::Error)> = (|| {
                     let tty_stream = target
                         .stream()
@@ -620,9 +623,12 @@ fn run_vt_mode(
                             Some(libc::EIO | libc::EPERM | libc::EBUSY)
                         );
                         let wrapped = io::Error::new(err.kind(), format!("{step}: {err}"));
-                        if transient && attempt < 9 {
-                            last_fallback_err = Some(wrapped);
-                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        if transient {
+                            if started.elapsed() >= std::time::Duration::from_millis(250) {
+                                backoff = std::time::Duration::from_millis(50);
+                            }
+                            std::thread::sleep(backoff);
+                            backoff = (backoff * 2).min(max_backoff);
                             continue;
                         }
                         if let Some(note) = &note {
@@ -634,14 +640,6 @@ fn run_vt_mode(
                         return Err(wrapped);
                     }
                 }
-            }
-
-            let err = last_fallback_err
-                .unwrap_or_else(|| io::Error::other("raw TTY fallback failed"));
-            if let Some(note) = &note {
-                Err(io::Error::new(err.kind(), format!("{note}\n{err}")))
-            } else {
-                Err(err)
             }
         })?;
 

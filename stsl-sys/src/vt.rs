@@ -127,6 +127,19 @@ impl Console {
             action()
         })
     }
+
+    /// Switch to `target`, wait for it to become active, and engage `VT_LOCKSWITCH`, failing
+    /// loudly instead of running `action` unlocked if any VT ioctl fails.
+    pub fn try_on_vt_locked<T>(
+        &self,
+        target: &Vt,
+        action: impl Fn() -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let current = self.current_vt();
+        let _switch = VtSwitchGuard::try_acquire(self, &current, target)?;
+        let _lock = VtLockGuard::try_acquire(self)?;
+        action()
+    }
 }
 
 pub struct VtLockGuard<'c> {
@@ -137,6 +150,13 @@ impl<'c> VtLockGuard<'c> {
     fn acquire(console: &'c Console) -> Self {
         console.inner.lockswitch();
         Self { console }
+    }
+
+    fn try_acquire(console: &'c Console) -> std::io::Result<Self> {
+        console.inner.try_lockswitch().map_err(|err| {
+            std::io::Error::new(err.kind(), format!("VT_LOCKSWITCH failed: {err}"))
+        })?;
+        Ok(Self { console })
     }
 }
 
@@ -158,6 +178,24 @@ impl<'c, 'vt> VtSwitchGuard<'c, 'vt> {
 
         Self { console, from }
     }
+
+    fn try_acquire(
+        console: &'c Console,
+        from: &'vt Vt<'c>,
+        to: &'vt Vt<'c>,
+    ) -> std::io::Result<Self> {
+        console.inner.try_activate(to).map_err(|err| {
+            std::io::Error::new(err.kind(), format!("VT_ACTIVATE({}) failed: {err}", to.number()))
+        })?;
+        let guard = Self { console, from };
+        console.inner.try_wait_active(to).map_err(|err| {
+            std::io::Error::new(
+                err.kind(),
+                format!("VT_WAITACTIVE({}) failed: {err}", to.number()),
+            )
+        })?;
+        Ok(guard)
+    }
 }
 
 impl<'c, 'vt> Drop for VtSwitchGuard<'c, 'vt> {
@@ -173,8 +211,11 @@ trait IoctlConsole {
     fn try_get_next_vt<'c>(&self, console: &'c Console) -> std::io::Result<Vt<'c>>;
     fn try_get_next_vt_above<'c>(&self, console: &'c Console, min_vt: i32) -> std::io::Result<Vt<'c>>;
     fn activate(&self, vt: &Vt);
+    fn try_activate(&self, vt: &Vt) -> std::io::Result<()>;
     fn wait_active(&self, vt: &Vt);
+    fn try_wait_active(&self, vt: &Vt) -> std::io::Result<()>;
     fn lockswitch(&self);
+    fn try_lockswitch(&self) -> std::io::Result<()>;
     fn unlockswitch(&self);
     unsafe fn disallocate(&self, vt: &Vt);
 }
@@ -226,22 +267,47 @@ impl IoctlConsole for Inner {
     }
 
     fn activate(&self, vt: &Vt) {
+        let _ = self.try_activate(vt);
+    }
+
+    fn try_activate(&self, vt: &Vt) -> std::io::Result<()> {
         let n: libc::c_int = vt.number.0;
-        unsafe {
-            libc::ioctl(self.fd(), sys::VT_ACTIVATE, n);
+        let ret = unsafe { libc::ioctl(self.fd(), sys::VT_ACTIVATE, n) };
+        if ret == -1 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
         }
     }
 
     fn wait_active(&self, vt: &Vt) {
+        let _ = self.try_wait_active(vt);
+    }
+
+    fn try_wait_active(&self, vt: &Vt) -> std::io::Result<()> {
         let n: libc::c_int = vt.number.0;
-        unsafe {
-            libc::ioctl(self.fd(), sys::VT_WAITACTIVE, n);
+        loop {
+            let ret = unsafe { libc::ioctl(self.fd(), sys::VT_WAITACTIVE, n) };
+            if ret != -1 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
         }
     }
 
     fn lockswitch(&self) {
-        unsafe {
-            libc::ioctl(self.fd(), sys::VT_LOCKSWITCH, 1);
+        let _ = self.try_lockswitch();
+    }
+
+    fn try_lockswitch(&self) -> std::io::Result<()> {
+        let ret = unsafe { libc::ioctl(self.fd(), sys::VT_LOCKSWITCH, 1) };
+        if ret == -1 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
         }
     }
 
