@@ -89,8 +89,9 @@ Status messages appear **underneath** the password box: authentication status pe
 Installs `kitty`, `cage`, and PAM headers, builds `stsl`, and installs both binaries:
 
 ```sh
-./install.sh --setuid        # installs to /usr/local/bin and enables promptless VT locking
-./install.sh --user          # installs to ~/.local/bin (without setuid)
+./install.sh                 # installs to /usr/local/bin + /usr/local/lib/stsl with setuid enabled
+./install.sh --no-setuid     # skips setuid (use `sudo -n stsl` or `--no-cage`)
+./install.sh --user          # installs to ~/.local/bin + ~/.local/lib/stsl (without setuid)
 ```
 
 ### Option 2: Arch Linux `PKGBUILD`

@@ -33,7 +33,7 @@ build() {
 
 package() {
     cd "${srcdir}/${pkgname}"
-    install -Dm755 "target/release/stsl" "${pkgdir}/usr/bin/stsl"
+    install -Dm4755 "target/release/stsl" "${pkgdir}/usr/bin/stsl"
     install -Dm755 "target/release/stsl-interface" "${pkgdir}/usr/lib/stsl/stsl-interface"
     install -Dm644 "LICENSE.MIT" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE.MIT"
     install -Dm644 "LICENSE.Apache-2.0" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE.Apache-2.0"

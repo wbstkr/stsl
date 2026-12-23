@@ -4,7 +4,8 @@ set -euo pipefail
 PREFIX="/usr/local"
 SKIP_DEPS=0
 USE_USER_PREFIX=0
-ENABLE_SETUID=0
+ENABLE_SETUID=1
+EXPLICIT_SETUID=0
 
 usage() {
     cat <<'EOF'
@@ -14,12 +15,15 @@ Installs runtime/build dependencies (kitty, cage, PAM), builds stsl in release
 mode, installs `stsl` into `<prefix>/bin`, and installs `stsl-interface` into
 `<prefix>/lib/stsl`.
 
+System installs enable root setuid (chmod 4755) on `stsl` by default so
+locked-VT locking works immediately without sudo prompts.
+
 Options:
-  --user           Install into ~/.local/bin (no sudo required for binary copy)
+  --user           Install into ~/.local/bin (implies --no-setuid)
   --prefix <DIR>   Install into <DIR>/bin (default: /usr/local)
   --skip-deps      Skip installing system packages via the package manager
-  --setuid         Set root setuid (chmod 4755) on `stsl` so hypridle can lock
-                   without a sudo prompt (drops back to your user before cage/kitty)
+  --setuid         Enable root setuid (chmod 4755) on `stsl` (default for system installs)
+  --no-setuid      Skip setting root setuid (use `sudo -n stsl` or `--no-cage`)
   -h, --help       Show this help message
 EOF
 }
@@ -29,6 +33,9 @@ while [[ $# -gt 0 ]]; do
         --user)
             USE_USER_PREFIX=1
             PREFIX="${HOME}/.local"
+            if [[ "$EXPLICIT_SETUID" -eq 0 ]]; then
+                ENABLE_SETUID=0
+            fi
             shift
             ;;
         --prefix)
@@ -45,6 +52,12 @@ while [[ $# -gt 0 ]]; do
             ;;
         --setuid)
             ENABLE_SETUID=1
+            EXPLICIT_SETUID=1
+            shift
+            ;;
+        --no-setuid)
+            ENABLE_SETUID=0
+            EXPLICIT_SETUID=1
             shift
             ;;
         -h|--help)
@@ -119,6 +132,6 @@ if [[ "$ENABLE_SETUID" -eq 0 ]]; then
 To enable true VT-locked screen locking (no sudo prompt, works with hypridle):
   sudo chown root:root ${BIN_DIR}/stsl && sudo chmod 4755 ${BIN_DIR}/stsl
 
-(Or re-run this script with --setuid, or configure a NOPASSWD sudoers rule for \`sudo -n stsl\`.)
+(Or re-run this script without --no-setuid/--user, or configure a NOPASSWD sudoers rule for \`sudo -n stsl\`.)
 EOF
 fi

@@ -72,9 +72,9 @@ fn clone_fd_pair(stream: &vt::VtStream<'_>) -> io::Result<(Stdio, Stdio)> {
     Ok((dup_one()?, dup_one()?))
 }
 
-fn resolve_interface_path(opts: &Options) -> io::Result<PathBuf> {
+fn resolve_interface_path_with(opts: &Options, setuid: bool) -> io::Result<PathBuf> {
     if opts.relative_interface {
-        if user::is_setuid() {
+        if setuid {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "--relative-interface is disabled when stsl is running setuid root",
@@ -84,40 +84,54 @@ fn resolve_interface_path(opts: &Options) -> io::Result<PathBuf> {
     }
 
     let raw = opts.interface_path.to_string_lossy();
-    if raw == "stsl-interface" {
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            let sibling = dir.join("stsl-interface");
-            if sibling.is_file() {
-                return Ok(sibling);
-            }
-            if let Some(prefix) = dir.parent() {
-                let libexec = prefix.join("lib").join("stsl").join("stsl-interface");
-                if libexec.is_file() {
-                    return Ok(libexec);
-                }
-            }
+    if raw != "stsl-interface" {
+        if setuid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "--interface-path is disabled when stsl is running setuid root",
+            ));
         }
-        for candidate in [
-            "/usr/local/lib/stsl/stsl-interface",
-            "/usr/lib/stsl/stsl-interface",
-        ] {
-            let path = PathBuf::from(candidate);
-            if path.is_file() {
-                return Ok(path);
-            }
-        }
-        if kitty::binary_exists(&raw) {
-            return Ok(opts.interface_path.clone());
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "Could not find `stsl-interface` next to `stsl`, in `<prefix>/lib/stsl/`, or on $PATH.",
-        ));
+        return Ok(opts.interface_path.clone());
     }
 
-    Ok(opts.interface_path.clone())
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("stsl-interface");
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+        if let Some(prefix) = dir.parent() {
+            let libexec = prefix.join("lib").join("stsl").join("stsl-interface");
+            if libexec.is_file() {
+                return Ok(libexec);
+            }
+        }
+    }
+    for candidate in [
+        "/usr/local/lib/stsl/stsl-interface",
+        "/usr/lib/stsl/stsl-interface",
+    ] {
+        let path = PathBuf::from(candidate);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    if !setuid && kitty::binary_exists(&raw) {
+        return Ok(opts.interface_path.clone());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        if setuid {
+            "Could not find `stsl-interface` next to `stsl` or in `<prefix>/lib/stsl/`."
+        } else {
+            "Could not find `stsl-interface` next to `stsl`, in `<prefix>/lib/stsl/`, or on $PATH."
+        },
+    ))
+}
+
+fn resolve_interface_path(opts: &Options) -> io::Result<PathBuf> {
+    resolve_interface_path_with(opts, user::is_setuid())
 }
 
 fn build_interface_args(
@@ -814,5 +828,15 @@ ReserveVT=9
         update_logind_autovt_bounds(sample, &mut n_auto_vts, &mut reserve_vt);
         assert_eq!(n_auto_vts, 8);
         assert_eq!(reserve_vt, 9);
+    }
+
+    #[test]
+    fn rejects_custom_interface_path_when_setuid() {
+        let opts = Options::parse_from(["stsl", "--interface-path", "/tmp/evil"]);
+        let err = resolve_interface_path_with(&opts, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let allowed = resolve_interface_path_with(&opts, false).unwrap();
+        assert_eq!(allowed, PathBuf::from("/tmp/evil"));
     }
 }
