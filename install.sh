@@ -11,7 +11,8 @@ usage() {
 Usage: ./install.sh [OPTIONS]
 
 Installs runtime/build dependencies (kitty, cage, PAM), builds stsl in release
-mode, and installs `stsl` and `stsl-interface` into `<prefix>/bin`.
+mode, installs `stsl` into `<prefix>/bin`, and installs `stsl-interface` into
+`<prefix>/lib/stsl`.
 
 Options:
   --user           Install into ~/.local/bin (no sudo required for binary copy)
@@ -90,12 +91,15 @@ echo "Building stsl (release)..."
 cargo build --release
 
 BIN_DIR="${PREFIX}/bin"
-if [[ "$USE_USER_PREFIX" -eq 1 || ( -d "$BIN_DIR" && -w "$BIN_DIR" ) ]]; then
+LIB_DIR="${PREFIX}/lib/stsl"
+if [[ "$USE_USER_PREFIX" -eq 1 || ( -d "$BIN_DIR" && -w "$BIN_DIR" && ( ! -e "$LIB_DIR" || -w "$LIB_DIR" ) ) ]]; then
     install -Dm755 target/release/stsl "${BIN_DIR}/stsl"
-    install -Dm755 target/release/stsl-interface "${BIN_DIR}/stsl-interface"
+    install -Dm755 target/release/stsl-interface "${LIB_DIR}/stsl-interface"
+    rm -f "${BIN_DIR}/stsl-interface"
 else
     sudo install -Dm755 target/release/stsl "${BIN_DIR}/stsl"
-    sudo install -Dm755 target/release/stsl-interface "${BIN_DIR}/stsl-interface"
+    sudo install -Dm755 target/release/stsl-interface "${LIB_DIR}/stsl-interface"
+    sudo rm -f "${BIN_DIR}/stsl-interface"
 fi
 
 if [[ "$ENABLE_SETUID" -eq 1 ]]; then
@@ -104,7 +108,7 @@ if [[ "$ENABLE_SETUID" -eq 1 ]]; then
     sudo chmod 4755 "${BIN_DIR}/stsl"
 fi
 
-echo "Installed stsl and stsl-interface to ${BIN_DIR}."
+echo "Installed stsl to ${BIN_DIR}/stsl and stsl-interface to ${LIB_DIR}/stsl-interface."
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
     echo "Note: ${BIN_DIR} is not currently on your \$PATH."
 fi

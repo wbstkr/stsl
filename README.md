@@ -35,11 +35,16 @@ cache_age = -1
 
 [ui]
 title = "Locked"
-prompt = "Password"
+# "left", "center", or "right"
+title_align = "center"
+# Set to "" to omit the label (and spacing) before the username / input
+username_prompt = "Username "
+prompt = "Password "
 show_username = false
 input_width = 32
 borders = true
-shadow = false
+# "simple", "outset", or "none"
+border_style = "simple"
 # "" hides input completely; default is "*" (or e.g. "•")
 password_mask = "*"
 show_theme_hint = false
@@ -103,7 +108,7 @@ Build dependency: `libpam0g-dev` (Debian/Ubuntu) or `pam` (Arch/Fedora). `libcla
 cargo build --release
 ```
 
-Run directly from `target/release/stsl` (it automatically finds the sibling `stsl-interface` binary), or copy both `target/release/stsl` and `target/release/stsl-interface` to somewhere on `$PATH`.
+Run directly from `target/release/stsl` (it automatically finds the sibling `stsl-interface` binary), or install `stsl` on `$PATH` with `stsl-interface` in `<prefix>/lib/stsl/` (e.g. `/usr/local/lib/stsl/stsl-interface`).
 
 ## Enabling True Locking (for `hypridle` / keybinds)
 

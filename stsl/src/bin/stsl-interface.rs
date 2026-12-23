@@ -14,7 +14,9 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use stsl::config::{Config, DEFAULT_THEME_NAME, load_config, persist_theme};
+use stsl::config::{
+    BorderStyleConfig, Config, DEFAULT_THEME_NAME, TitleAlignConfig, load_config, persist_theme,
+};
 use stsl::kitten_themes::{
     self, KittyThemeEntry, ThemeFilter, ThemeSource, discover_themes, fetch_theme_conf,
     filter_themes, refresh_kitten_cache,
@@ -590,13 +592,21 @@ fn open_theme_picker(s: &mut Cursive, state: &SharedState) {
     let _ = s.focus_name("theme_list");
 }
 
+fn to_h_align(align: TitleAlignConfig) -> HAlign {
+    match align {
+        TitleAlignConfig::Left => HAlign::Left,
+        TitleAlignConfig::Center => HAlign::Center,
+        TitleAlignConfig::Right => HAlign::Right,
+    }
+}
+
 fn build_theme(cfg: &Config) -> Theme {
     let mut theme = Theme {
-        shadow: cfg.ui.shadow,
-        borders: if cfg.ui.borders {
-            BorderStyle::Simple
-        } else {
-            BorderStyle::None
+        shadow: false,
+        borders: match cfg.ui.effective_border_style() {
+            BorderStyleConfig::Simple => BorderStyle::Simple,
+            BorderStyleConfig::Outset => BorderStyle::Outset,
+            BorderStyleConfig::None => BorderStyle::None,
         },
         palette: Palette::terminal_default(),
     };
@@ -656,32 +666,41 @@ fn main() -> std::io::Result<()> {
     let mut layout = LinearLayout::vertical();
 
     if cfg.ui.show_username {
-        layout.add_child(TextView::new(format!("User: {}", opts.user)));
-        layout.add_child(DummyView);
+        let user_line = if cfg.ui.username_prompt.is_empty() {
+            opts.user.clone()
+        } else {
+            format!("{}{}", cfg.ui.username_prompt, opts.user)
+        };
+        layout.add_child(TextView::new(user_line));
     } else {
         layout.add_child(DummyView);
     }
 
-    layout.add_child(
-        LinearLayout::horizontal()
-            .child(TextView::new(cfg.ui.prompt.clone()))
-            .child(DummyView.fixed_width(1))
-            .child(
-                MaskedInput::new(cfg.ui.mask_char())
-                    .on_submit(move |s, pw| {
-                        try_login(s, &state_submit, pw);
-                    })
-                    .with_name("pw")
-                    .fixed_width(cfg.ui.input_width),
-            ),
+    let mut pw_row = LinearLayout::horizontal();
+    if !cfg.ui.prompt.is_empty() {
+        pw_row.add_child(TextView::new(cfg.ui.prompt.clone()));
+    }
+    pw_row.add_child(
+        MaskedInput::new(cfg.ui.mask_char())
+            .on_submit(move |s, pw| {
+                try_login(s, &state_submit, pw);
+            })
+            .with_name("pw")
+            .fixed_width(cfg.ui.input_width),
     );
+    layout.add_child(pw_row);
 
+    let title_align = to_h_align(cfg.ui.title_align);
     let mut screen = LinearLayout::vertical();
-    if cfg.ui.borders {
-        screen.add_child(Dialog::around(layout).title(cfg.ui.title));
+    if cfg.ui.effective_border_style() != BorderStyleConfig::None {
+        screen.add_child(
+            Dialog::around(layout)
+                .title(cfg.ui.title)
+                .title_position(title_align),
+        );
     } else {
         let mut bare = LinearLayout::vertical()
-            .child(TextView::new(cfg.ui.title))
+            .child(TextView::new(cfg.ui.title).h_align(title_align))
             .child(DummyView);
         bare.add_child(layout);
         screen.add_child(bare);

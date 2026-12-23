@@ -92,13 +92,28 @@ fn resolve_interface_path(opts: &Options) -> io::Result<PathBuf> {
             if sibling.is_file() {
                 return Ok(sibling);
             }
+            if let Some(prefix) = dir.parent() {
+                let libexec = prefix.join("lib").join("stsl").join("stsl-interface");
+                if libexec.is_file() {
+                    return Ok(libexec);
+                }
+            }
+        }
+        for candidate in [
+            "/usr/local/lib/stsl/stsl-interface",
+            "/usr/lib/stsl/stsl-interface",
+        ] {
+            let path = PathBuf::from(candidate);
+            if path.is_file() {
+                return Ok(path);
+            }
         }
         if kitty::binary_exists(&raw) {
             return Ok(opts.interface_path.clone());
         }
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "Could not find `stsl-interface` next to `stsl` or on $PATH.",
+            "Could not find `stsl-interface` next to `stsl`, in `<prefix>/lib/stsl/`, or on $PATH.",
         ));
     }
 

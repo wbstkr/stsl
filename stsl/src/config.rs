@@ -51,15 +51,35 @@ impl Default for KittyConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BorderStyleConfig {
+    #[default]
+    Simple,
+    Outset,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TitleAlignConfig {
+    #[default]
+    Center,
+    Left,
+    Right,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     pub title: String,
+    pub title_align: TitleAlignConfig,
+    pub username_prompt: String,
     pub prompt: String,
     pub show_username: bool,
     pub input_width: usize,
     pub borders: bool,
-    pub shadow: bool,
+    pub border_style: BorderStyleConfig,
     /// Empty string hides input completely; otherwise the first char masks each typed char.
     pub password_mask: String,
     pub show_theme_hint: bool,
@@ -69,11 +89,13 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             title: "Locked".to_string(),
-            prompt: "Password".to_string(),
+            title_align: TitleAlignConfig::Center,
+            username_prompt: "Username ".to_string(),
+            prompt: "Password ".to_string(),
             show_username: false,
             input_width: 32,
             borders: true,
-            shadow: false,
+            border_style: BorderStyleConfig::Simple,
             password_mask: "*".to_string(),
             show_theme_hint: false,
         }
@@ -83,6 +105,14 @@ impl Default for UiConfig {
 impl UiConfig {
     pub fn mask_char(&self) -> Option<char> {
         self.password_mask.chars().next()
+    }
+
+    pub fn effective_border_style(&self) -> BorderStyleConfig {
+        if !self.borders {
+            BorderStyleConfig::None
+        } else {
+            self.border_style
+        }
     }
 }
 
@@ -225,12 +255,58 @@ mod tests {
         assert_eq!(cfg.kitty.cage_args, vec!["-s"]);
         assert_eq!(cfg.kitty.cache_age, -1);
         assert_eq!(cfg.ui.title, "Locked");
-        assert_eq!(cfg.ui.prompt, "Password");
+        assert_eq!(cfg.ui.title_align, TitleAlignConfig::Center);
+        assert_eq!(cfg.ui.username_prompt, "Username ");
+        assert_eq!(cfg.ui.prompt, "Password ");
         assert_eq!(cfg.ui.input_width, 32);
         assert!(cfg.ui.borders);
-        assert!(!cfg.ui.shadow);
+        assert_eq!(cfg.ui.border_style, BorderStyleConfig::Simple);
+        assert_eq!(cfg.ui.effective_border_style(), BorderStyleConfig::Simple);
         assert_eq!(cfg.ui.mask_char(), Some('*'));
         assert_eq!(cfg.auth.pam_service, "system-auth");
+    }
+
+    #[test]
+    fn parses_border_style_title_align_and_blank_prompts() {
+        let path = temp_path("ui-style");
+        fs::write(
+            &path,
+            r#"
+[ui]
+title_align = "left"
+border_style = "outset"
+username_prompt = ""
+prompt = ""
+"#,
+        )
+        .unwrap();
+
+        let (cfg, _) = load_config(Some(&path)).unwrap();
+        assert_eq!(cfg.ui.title_align, TitleAlignConfig::Left);
+        assert_eq!(cfg.ui.effective_border_style(), BorderStyleConfig::Outset);
+        assert_eq!(cfg.ui.username_prompt, "");
+        assert_eq!(cfg.ui.prompt, "");
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn borders_false_overrides_border_style() {
+        let path = temp_path("borders-false");
+        fs::write(
+            &path,
+            r#"
+[ui]
+borders = false
+border_style = "outset"
+"#,
+        )
+        .unwrap();
+
+        let (cfg, _) = load_config(Some(&path)).unwrap();
+        assert_eq!(cfg.ui.effective_border_style(), BorderStyleConfig::None);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
