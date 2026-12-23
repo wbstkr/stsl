@@ -103,6 +103,13 @@ impl Console {
         self.inner.try_get_next_vt(self)
     }
 
+    /// Allocate a free VT numbered at least `min_vt` (up to 15, avoiding systemd-logind's
+    /// `autovt@ttyN` range so `getty@ttyN.service` does not race for the VT). Falls back to
+    /// `VT_OPENQRY` if `VT_GETSTATE` fails or no higher VT in `min_vt..=15` is free.
+    pub fn try_new_vt_above(&self, min_vt: i32) -> std::io::Result<Vt<'_>> {
+        self.inner.try_get_next_vt_above(self, min_vt)
+    }
+
     pub fn lock_switch(&self) -> VtLockGuard<'_> {
         VtLockGuard::acquire(self)
     }
@@ -164,6 +171,7 @@ trait IoctlConsole {
     fn get_current_vt(&self) -> Vt<'_>;
     fn get_next_vt<'c>(&self, console: &'c Console) -> Vt<'c>;
     fn try_get_next_vt<'c>(&self, console: &'c Console) -> std::io::Result<Vt<'c>>;
+    fn try_get_next_vt_above<'c>(&self, console: &'c Console, min_vt: i32) -> std::io::Result<Vt<'c>>;
     fn activate(&self, vt: &Vt);
     fn wait_active(&self, vt: &Vt);
     fn lockswitch(&self);
@@ -200,6 +208,21 @@ impl IoctlConsole for Inner {
         }
 
         Ok(Vt::allocate_with_number(console, VtNumber(n)))
+    }
+
+    fn try_get_next_vt_above<'c>(
+        &self,
+        console: &'c Console,
+        min_vt: i32,
+    ) -> std::io::Result<Vt<'c>> {
+        let mut s = sys::vt_stat::default();
+        let ret = unsafe { libc::ioctl(self.fd(), sys::VT_GETSTATE, &mut s as *mut sys::vt_stat) };
+        if ret != -1
+            && let Some(n) = first_free_vt_in_state(s.v_state, min_vt)
+        {
+            return Ok(Vt::allocate_with_number(console, VtNumber(n)));
+        }
+        self.try_get_next_vt(console)
     }
 
     fn activate(&self, vt: &Vt) {
@@ -318,8 +341,33 @@ impl<'vt> VtStream<'vt> {
     }
 }
 
+fn first_free_vt_in_state(v_state: u16, min_vt: i32) -> Option<i32> {
+    let start = min_vt.max(1);
+    (start..=15).find(|&vt| (v_state & (1u16 << vt)) == 0)
+}
+
 impl<'vt> std::os::unix::io::AsRawFd for VtStream<'vt> {
     fn as_raw_fd(&self) -> i32 {
         self.file.as_raw_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_free_vt_in_state;
+
+    #[test]
+    fn skips_lower_and_allocated_vts() {
+        // Bit 0 is unused/reserved; bits 1, 2, 7 allocated.
+        let state = (1u16 << 1) | (1u16 << 2) | (1u16 << 7);
+        assert_eq!(first_free_vt_in_state(state, 7), Some(8));
+        assert_eq!(first_free_vt_in_state(state, 8), Some(8));
+        assert_eq!(first_free_vt_in_state(state, 1), Some(3));
+    }
+
+    #[test]
+    fn returns_none_when_high_vts_full() {
+        let state = 0xFF80u16; // bits 7..=15 all set
+        assert_eq!(first_free_vt_in_state(state, 7), None);
     }
 }

@@ -393,6 +393,58 @@ fn run_cage_in_systemd_session(
     Ok((output.status, stderr))
 }
 
+fn update_logind_autovt_bounds(contents: &str, n_auto_vts: &mut i32, reserve_vt: &mut i32) {
+    let mut in_login = false;
+    for raw in contents.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_login = line == "[Login]";
+            continue;
+        }
+        if !in_login {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let key = key.trim();
+            if let Ok(num) = val.trim().parse::<i32>() {
+                match key {
+                    "NAutoVTs" => *n_auto_vts = num.max(0),
+                    "ReserveVT" => *reserve_vt = num.max(0),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Prefer a free VT above systemd-logind's `NAutoVTs`/`ReserveVT` range (at least 7) so
+/// activating the VT does not trigger `autovt@ttyN` / `getty@ttyN.service`.
+fn preferred_min_vt() -> i32 {
+    let mut n_auto_vts = 6;
+    let mut reserve_vt = 6;
+
+    if let Ok(contents) = fs::read_to_string("/etc/systemd/logind.conf") {
+        update_logind_autovt_bounds(&contents, &mut n_auto_vts, &mut reserve_vt);
+    }
+    if let Ok(entries) = fs::read_dir("/etc/systemd/logind.conf.d") {
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("conf"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            if let Ok(contents) = fs::read_to_string(path) {
+                update_logind_autovt_bounds(&contents, &mut n_auto_vts, &mut reserve_vt);
+            }
+        }
+    }
+
+    n_auto_vts.max(reserve_vt).saturating_add(1).clamp(7, 15)
+}
+
 fn run_vt_mode(
     opts: &Options,
     cfg: &Config,
@@ -402,7 +454,8 @@ fn run_vt_mode(
     initial_theme: &str,
 ) -> io::Result<()> {
     let console = with_ctx("acquire VT console", vt::Console::acquire())?;
-    let target = with_ctx("allocate free VT (VT_OPENQRY)", console.try_new_vt())?;
+    let min_vt = preferred_min_vt();
+    let target = with_ctx("allocate free VT", console.try_new_vt_above(min_vt))?;
     let vt_num = target.number();
 
     let runtime_dir = with_ctx(
@@ -729,5 +782,22 @@ mod tests {
         let msg = format_cage_failure(status, "Failed to start transient service unit\n", "line1\nline2\n");
         assert!(msg.contains("systemd-run: Failed to start transient service unit"));
         assert!(msg.contains("line1\nline2"));
+    }
+
+    #[test]
+    fn parses_logind_autovt_bounds_in_login_section() {
+        let mut n_auto_vts = 6;
+        let mut reserve_vt = 6;
+        let sample = "\
+[Other]
+NAutoVTs=12
+[Login]
+# comment
+NAutoVTs=8
+ReserveVT=9
+";
+        update_logind_autovt_bounds(sample, &mut n_auto_vts, &mut reserve_vt);
+        assert_eq!(n_auto_vts, 8);
+        assert_eq!(reserve_vt, 9);
     }
 }
